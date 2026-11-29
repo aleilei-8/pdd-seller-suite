@@ -34,6 +34,13 @@ def _selftest():
     print("modules OK: pdd_publish / pdd_session / pdd_store / freight_1688 / collector")
     import jieba
     print("jieba OK")
+    # 图片处理依赖 numpy: 必须在打包态验证可 import, 否则上架去水印/辅助图会静默失效
+    try:
+        import numpy as np
+        import pdd_images, temu_images
+        print("IMAGE_MODULES_OK numpy =", np.__version__)
+    except Exception as e:
+        print("IMAGE_MODULES_FAIL =", repr(e))
     # 真正 spawn 一次 driver (node.exe), 验证中文路径/打包环境下驱动可用
     from playwright.sync_api import sync_playwright
     pw = sync_playwright().start()
