@@ -173,10 +173,15 @@ def build():
     # 这里改为把旧包整体重命名保留为备份, 让目标路径为空再构建: 不删任何文件, 可随时回退。
     if DIST.is_dir():
         import datetime
-        bak = DIST.parent / (DIST.name + "_backup_" +
-                             datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
-        DIST.rename(bak)
-        print(f"  [backup] 旧包已保留: {bak.name}")
+        # NO_BACKUP=1: 磁盘空间紧张时跳过备份(旧包由 PyInstaller --noconfirm 原地覆盖);
+        # 默认仍保留备份以便回退。
+        if os.environ.get("NO_BACKUP") == "1":
+            print("  [backup] NO_BACKUP=1, 跳过备份(旧包将被原地覆盖)")
+        else:
+            bak = DIST.parent / (DIST.name + "_backup_" +
+                                 datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+            DIST.rename(bak)
+            print(f"  [backup] 旧包已保留: {bak.name}")
     cmd = [sys.executable, "-m", "PyInstaller", str(SPEC.name),
            "--noconfirm", "--distpath", str(ROOT / "dist"),
            "--workpath", str(ROOT / "build"), "--clean"]
