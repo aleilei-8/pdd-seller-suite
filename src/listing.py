@@ -15,6 +15,7 @@ import json
 import copy
 from models import Product, ListingCandidate
 from pricing import PricingConfig, suggest_price, commission_rate_for
+from score_tiers import classify
 import title_opt
 
 
@@ -41,6 +42,17 @@ def build_listings(products: list, config: PricingConfig = None,
     config = config or PricingConfig()
     out = []
     for p in products:
+        # 评分档次随清单一起带出, 供分档展示 / 按档次上架
+        s = p.score or {}
+        if not s:
+            try:
+                import selector
+                s = selector.score_product(p, config)
+                p.score = s
+            except Exception:
+                s = {}
+        tier = classify(s.get("total", 0))
+
         terms = (terms_map or {}).get(p.item_id) or []
         try:
             r = title_opt.optimize(p, extra_terms=terms)
@@ -65,7 +77,11 @@ def build_listings(products: list, config: PricingConfig = None,
             net_margin=pb.net_margin, pdd_terms=terms,
             images=list(p.images or []),
             item_url=p.item_url,
-            grade="",
+            grade=tier["label"],
+            score_total=round(float(s.get("total") or 0), 1),
+            tier_key=tier["key"],
+            tier_advice=tier["advice"],
+            recommend=tier["recommend"],
             detail_images=list(p.detail_images or []),
             sku_dims=copy.deepcopy(p.sku_dims or []),
             sku_combos=sku_combos,
@@ -78,17 +94,20 @@ def build_listings(products: list, config: PricingConfig = None,
 
 def export_csv(candidates: list, path: str):
     """导出全量搬迁清单: 基础列 + 图片/SKU/属性列。"""
-    cols = ["item_id", "title", "cost_price", "inbound_shipping",
-            "outbound_shipping", "commission_rate", "suggest_price",
-            "net_profit", "net_margin", "pdd_terms", "images", "detail_images",
-            "category_name", "sku_dims", "sku_combos", "attributes", "item_url"]
+    cols = ["item_id", "title", "grade", "score_total", "tier_advice", "recommend",
+            "cost_price", "inbound_shipping", "outbound_shipping", "commission_rate",
+            "suggest_price", "net_profit", "net_margin", "pdd_terms", "images",
+            "detail_images", "category_name", "sku_dims", "sku_combos", "attributes",
+            "item_url"]
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(cols)
         for c in candidates:
             d = c.to_dict() if hasattr(c, "to_dict") else dict(c)
             w.writerow([
-                d.get("item_id", ""), d.get("title", ""), d.get("cost_price", 0),
+                d.get("item_id", ""), d.get("title", ""), d.get("grade", ""),
+                d.get("score_total", 0), d.get("tier_advice", ""),
+                "是" if d.get("recommend") else "否", d.get("cost_price", 0),
                 d.get("inbound_shipping", 0), d.get("outbound_shipping", 0),
                 d.get("commission_rate", 0), d.get("suggest_price", 0),
                 d.get("net_profit", 0), d.get("net_margin", 0),
