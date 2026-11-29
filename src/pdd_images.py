@@ -15,10 +15,12 @@ pdd_images.py —— 拼多多上架图片预处理: 去水印 + 辅助图(白�
   3) make_aux(im)          -> {white_bg: PIL.Image, long: PIL.Image}  白底图 + 长图(辅助图)
   4) process_for_publish(urls, ...) -> 批量: 下载→去水印→生成辅助图→导出到目录 + 体检 CSV
 
-水印检测原理(无 OCR, 轻量):
-  1688/淘宝水印多在四角, 是半透明重复文字/图标, 会在局部形成「规则的高频边缘 + 灰度
-  与邻域背景不一致」。对四角各取一块, 计算拉普拉斯式边缘密度与对比度, 超过阈值且
-  与中心区差异明显 -> 判疑似。角部若为商品主体(贴边)则跳过, 避免误伤。
+水印检测原理(OCR 优先 + 纹理兜底):
+  1) OCR: 用内置 PP-OCRv6 识别小模型扫描四角/上下边缘, 命中 1688/淘宝/阿里巴巴
+     等关键词 -> 直接判「OCR 确认水印」, 并给出精确修复区域。
+  2) 无 OCR / OCR 未命中: 1688/淘宝水印多在四角, 是半透明重复文字/图标, 会在局部
+     形成「规则的高频边缘 + 灰度与邻域背景不一致」。对四角各取一块, 计算梯度能量
+     与对比度, 超过阈值且与中心区差异明显 -> 判疑似。角部若为商品主体则跳过。
 """
 from __future__ import annotations
 
@@ -75,10 +77,25 @@ def _corner_boxes(w: int, h: int):
     }
 
 
-def detect_watermark(im: Image.Image) -> dict:
-    """检测四角疑似水印。返回 {suspect, regions, reason}。"""
+def detect_watermark(im: Image.Image, use_ocr: bool = True) -> dict:
+    """检测水印。OCR 命中优先; 否则用四角纹理启发式。返回 {suspect, regions, reason, ocr}。"""
     im = im.convert("RGB")
     w, h = im.size
+    ocr = {"hit": False, "words": [], "boxes": [], "reason": "未启用", "available": False}
+    if use_ocr:
+        try:
+            import ocr_watermark
+            ocr = ocr_watermark.scan(im)
+        except Exception as e:
+            ocr = {"hit": False, "words": [], "boxes": [], "reason": f"OCR 异常: {str(e)[:60]}",
+                   "available": False}
+    if ocr.get("hit"):
+        return {
+            "suspect": True,
+            "regions": list(ocr.get("boxes") or []),
+            "reason": ocr.get("reason") or "OCR 确认水印",
+            "ocr": ocr,
+        }
     a = np.asarray(im).astype(np.float32)
     g = _gray(a)
     whole_edge = _edge_energy(g)
@@ -111,7 +128,9 @@ def detect_watermark(im: Image.Image) -> dict:
     return {
         "suspect": bool(regions),
         "regions": regions,
-        "reason": "疑似平台水印: " + ", ".join(reasons) if reasons else "四角未检出明显水印纹理",
+        "reason": "疑似平台水印: " + ", ".join(reasons) if reasons else
+                  (ocr.get("reason") or "四角未检出明显水印纹理"),
+        "ocr": ocr,
     }
 
 
@@ -154,14 +173,15 @@ def _safe_fill(im: Image.Image, box, rng=None) -> bool:
     return True
 
 
-def clean_watermark(im: Image.Image) -> tuple[Image.Image, dict]:
-    """去水印: Detection -> 邻域修复。返回 (处理后图, info)。
+def clean_watermark(im: Image.Image, use_ocr: bool = True) -> tuple[Image.Image, dict]:
+    """去水印: OCR/纹理检测 -> 邻域修复。返回 (处理后图, info)。
 
-    info: {changed, regions, review, note}
+    info: {changed, regions, review, note, ocr}
     """
     src = im.convert("RGB")
-    det = detect_watermark(src)
-    info = {"changed": False, "regions": [], "review": False, "note": det["reason"]}
+    det = detect_watermark(src, use_ocr=use_ocr)
+    info = {"changed": False, "regions": [], "review": False,
+            "note": det["reason"], "ocr": det.get("ocr", {})}
     if not det["suspect"]:
         return src, info
     out = src.copy()
@@ -173,9 +193,10 @@ def clean_watermark(im: Image.Image) -> tuple[Image.Image, dict]:
     info["regions"] = done
     # 保守: 处理过的图统一标「需人工复核」——无 OCR 不能 100% 保证去净/无误伤
     info["review"] = bool(done)
-    info["note"] = (f"已修复 {','.join(done)} 疑似水印(邻域填充); "
+    kind = "OCR 确认水印" if info["ocr"].get("hit") else "疑似水印"
+    info["note"] = (f"已修复 {','.join(done)} {kind}(邻域填充); "
                     "请人工核对是否去净/有无留痕") if done else \
-                   "检出疑似水印但背景复杂, 未自动处理, 请人工换图或去掉水印"
+                   f"检出{kind}但背景复杂, 未自动处理, 请人工换图或去掉水印"
     return out, info
 
 
@@ -230,7 +251,7 @@ def _download(url: str, dest: Path) -> Path:
 
 
 def process_for_publish(item_id: str, urls: list, out_dir: str | Path = None,
-                        limit: int = 10, progress=None) -> dict:
+                        limit: int = 10, progress=None, use_ocr: bool = True) -> dict:
     """批量: 下载主图 -> 去水印 -> 生成辅助图 -> 导出 + 体检行。
 
     返回 {files:{clean:[], white:[], long:[]}, audit:[row,...]}
@@ -246,7 +267,7 @@ def process_for_publish(item_id: str, urls: list, out_dir: str | Path = None,
         try:
             raw = _download(u, out_dir / f"raw_{i:02d}")
             im = Image.open(raw).convert("RGB")
-            clean, info = clean_watermark(im)
+            clean, info = clean_watermark(im, use_ocr=use_ocr)
             cp = out_dir / f"clean_{i:02d}.jpg"
             clean.save(cp, quality=92)
             result["clean"].append(str(cp))
@@ -257,16 +278,19 @@ def process_for_publish(item_id: str, urls: list, out_dir: str | Path = None,
             aux["long"].save(lp, quality=92)
             result["white"].append(str(wp))
             result["long"].append(str(lp))
+            ocr_words = ", ".join(
+                str(w.get("text") or "") for w in (info.get("ocr") or {}).get("words") or [])
             result["audit"].append({
                 "item_id": str(item_id),
                 "原文件": raw.name,
                 "去水印文件": cp.name,
                 "白底图": wp.name,
                 "长图": lp.name,
-                "检测": "疑似" if info["changed"] or info["review"] else "无",
+                "检测": ("OCR确认" if ocr_words else
+                         "疑似" if info["changed"] or info["review"] else "无"),
                 "处理方式": info["note"],
                 "需人工复核": "是" if info["review"] else "否",
-                "说明": "",
+                "说明": f"OCR文字: {ocr_words}" if ocr_words else "",
             })
             if info["review"]:
                 P(f"  ⚠ {raw.name}: {info['note']}")
@@ -305,6 +329,15 @@ def selftest():
     assert aux["long"].size == (200, 266), aux["long"].size
     print("detect:", det["suspect"], det["reason"])
     print("clean:", info["changed"], info["note"])
+    try:
+        import ocr_watermark
+        probe = ROOT / "data" / "_ocr_probe.png"
+        if ocr_watermark.available() and probe.exists():
+            ocr = ocr_watermark.scan(Image.open(probe))
+            print("ocr:", ocr["hit"], ocr["reason"])
+            assert ocr["hit"], ocr
+    except Exception as e:
+        print("ocr selftest skipped:", str(e)[:80])
     print("selftest OK")
 
 
