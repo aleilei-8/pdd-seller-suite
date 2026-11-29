@@ -41,6 +41,13 @@ def _selftest():
         print("IMAGE_MODULES_OK numpy =", np.__version__)
     except Exception as e:
         print("IMAGE_MODULES_FAIL =", repr(e))
+    # OCR 水印识别: 离线模型 + onnxruntime 必须能在打包态加载
+    try:
+        import ocr_watermark
+        print("OCR_MODEL_OK =", ocr_watermark.available(),
+              "path =", ocr_watermark.model_path())
+    except Exception as e:
+        print("OCR_MODEL_FAIL =", repr(e))
     # 真正 spawn 一次 driver (node.exe), 验证中文路径/打包环境下驱动可用
     from playwright.sync_api import sync_playwright
     pw = sync_playwright().start()
