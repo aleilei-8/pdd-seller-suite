@@ -88,7 +88,11 @@ class ListingCandidate:
     pdd_terms: list = field(default_factory=list)
     images: list = field(default_factory=list)       # 轮播主图(全量, 不只第一张)
     item_url: str = ""
-    grade: str = ""
+    grade: str = ""                       # 评分档次名称(强烈推荐/可上架/...)
+    score_total: float = 0.0              # 选品综合分
+    tier_key: str = ""                    # 档次 key(供按档次筛选/上架)
+    tier_advice: str = ""                 # 上架建议(优先上架/不鼓励上架...)
+    recommend: bool = False               # 该档次是否推荐上架
     # ---- 全量搬迁新增: 发布到拼多多所需 ----
     detail_images: list = field(default_factory=list)  # 详情图
     sku_dims: list = field(default_factory=list)       # 规格维度
