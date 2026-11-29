@@ -21,7 +21,9 @@ hidden = [
     # AI 助手 + 编排/客服只读模块(ai_assistant 内有函数级 import, 显式声明更稳妥)
     "ai_assistant", "monitor", "ad_roi", "finance", "competitor",
     "compliance", "active_words", "cs_scripts", "cs_qa", "cs_aftersales", "cs_sla",
-    "daily_brief", "listing_audit", "text_menu", "temu", "temu_images",
+    "daily_brief", "listing_audit", "text_menu", "temu", "temu_images", "pdd_images",
+    # 图像去水印/抠白底依赖 numpy(之前误排除导致打包态图片功能不可用)
+    "numpy", "numpy.core", "numpy._core",
 ]
 
 datas = []
@@ -42,7 +44,7 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        "matplotlib", "numpy", "pandas", "scipy", "PyQt5", "PySide2",
+        "matplotlib", "pandas", "scipy", "PyQt5", "PySide2",
         "PySide6", "pytest", "IPython", "notebook", "tkinter.test",
     ],
     noarchive=False,
