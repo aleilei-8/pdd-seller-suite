@@ -69,6 +69,9 @@ DEFAULT_CFG = {
                                 # 后台规格表过大/卡顿时可改 30 之类的小值
                                 # 注: 实际能填多少行仍取决于 PDD 后台已添加的规格行数
     "image_max_bytes": 8388608, # 单张图片大小上限 8MB, 超了跳过
+    "remove_watermark": True,   # 本地去除 1688/淘宝平台水印(不伪造来源), 处理后需人工复核
+    "upload_aux_images": True,  # 上传辅助图(白底图/长图), 搜索/推荐流量位所需
+    "auto_create_sku_dims": True,  # 从 sku_dims 自动建颜色/尺码规格; 失败会明确报错跳过
     "price_source": "sku",      # sku=按每款反算价 / single=统一用 suggest_price
     "single_price_ratio": 1.10, # 单买价 = 建议售价 × 该系数
     "group_discount": 2.0,      # 拼单价 = 单买价 - 1~3 元(默认 2)
@@ -198,19 +201,39 @@ def _download_image(url: str, dest_dir: str, max_bytes: int = 8388608) -> str:
     return path
 
 
-def _download_many(urls, limit, prog=None, max_bytes=8388608):
-    """遍历全部候选 URL, 直到凑够 limit 张可用图片; 单张失败自动跳过并试下一张。"""
-    out, skipped = [], 0
+def _download_many(urls, limit, prog=None, max_bytes=8388608, clean_wm=False):
+    """遍历全部候选 URL, 直到凑够 limit 张可用图片; 单张失败自动跳过并试下一张。
+
+    clean_wm=True: 下载后做本地去水印(去第三方平台水印, 不伪造来源); 处理失败回退原图。
+    """
+    out, skipped, cleaned = [], 0, 0
     cap = int(limit or 0)
     for u in (urls or []):
         if len(out) >= cap:
             break
         try:
-            out.append(_download_image(u, tempfile.gettempdir(), max_bytes))
+            p = _download_image(u, tempfile.gettempdir(), max_bytes)
+            if clean_wm:
+                try:
+                    from PIL import Image
+                    import pdd_images
+                    im = Image.open(p).convert("RGB")
+                    clean, info = pdd_images.clean_watermark(im)
+                    if info.get("changed"):
+                        cp = os.path.join(tempfile.gettempdir(),
+                                          "pdd_clean_%d.jpg" % (int(time.time() * 1000000)))
+                        clean.save(cp, quality=92)
+                        p = cp
+                        cleaned += 1
+                except Exception:
+                    pass  # 去水印失败回退原图, 不阻断上架
+            out.append(p)
         except Exception:
             skipped += 1
     if prog and skipped:
         prog(f"    ⚠ {skipped} 张图片下载失败/非 jpg-png/超限, 已跳过去试下一张")
+    if prog and cleaned:
+        prog(f"    🧹 本地去水印处理 {cleaned} 张(请人工复核, 不伪造来源)")
     return out
 
 
@@ -271,6 +294,9 @@ S_TITLE = 'input[placeholder^="商品标题组成"]'
 S_CAROUSEL = ('input[type=file][data-tracking-click-viewid="local_upload"], '
               'input[type=file][data-tracking-click-viewid="carousel_img_localfile_upload"]')
 S_DETAIL = 'input[type=file][data-tracking-click-viewid="detail_img_localfile_upload"]'
+# 辅助图(白底图/长图): 用于搜索/推荐流量, 不传会被判"辅助图未上传"
+S_WHITE_BG = 'input[type=file][data-tracking-click-viewid="white_bg_img_localfile_upload"]'
+S_LONG_IMG = 'input[type=file][data-tracking-click-viewid="long_img_localfile_upload"]'
 S_ADVICE_PRICE = 'input[data-tracking-click-viewid="goods_advice_price"]'
 # 运费模板真实控件是 radio 卡片组, 不是「请选择运费模板」下拉框(旧版找错控件)
 S_FREIGHT = '[id="service.is_default_template_id"]'
@@ -1000,6 +1026,83 @@ def _fill_freight(page, cfg, prog=None):
     return False, f"运费模板({pk.get('reason')}; 默认卡片: {', '.join(st.get('options') or [])})"
 
 
+def _ensure_sku_dims(page, c, cfg, prog=None):
+    """按 sku_dims 在拼多多后台创建规格维度(颜色/尺码)。
+
+    后台规则: 最多 2 个规格类型; 每个维度可添加若干值(颜色还可配图)。
+    若后台已有规格行则不重复添加, 避免把表搞乱。
+    返回 (ok: bool, note: str)。全部操作尽力而为, 失败如实回报。
+    """
+    def P(m):
+        if prog:
+            prog(m)
+
+    dims = c.get("sku_dims") or []
+    if not dims:
+        return False, "无规格维度数据(源站未采集到颜色/尺码)"
+
+    # 只取前 2 个维度(平台上限), 每个维度最多 30 个值
+    dims = dims[:2]
+    add_btn = page.locator("button:has-text('添加规格类型')")
+    try:
+        n_add = add_btn.count()
+    except Exception:
+        n_add = 0
+    if not n_add:
+        # 已有规格维度时不再重复创建
+        return False, "后台无『添加规格类型』按钮(可能已有规格, 跳过以免重复)"
+
+    created = []
+    for d in dims:
+        name = str(d.get("name") or "").strip()
+        vals = [str(v.get("name") or "").strip() for v in (d.get("values") or [])]
+        vals = [v for v in vals if v][:30]
+        if not name or not vals:
+            continue
+        try:
+            add_btn.first.click(timeout=4000)
+            time.sleep(0.5)
+            # 弹出规格类型选择: 选自定义/颜色/尺码, 再填值(不同版本 DOM 有差异)
+            # 优先点「颜色」/「尺码」这类现成类型, 否则用输入框自定义
+            picked = False
+            for kw in (name, "自定义", "颜色", "尺码"):
+                try:
+                    opt = page.locator(f"[role=option]:has-text('{kw}'), li:has-text('{kw}'), span:has-text('{kw}')")
+                    if opt.count() > 0:
+                        opt.first.click(timeout=2500)
+                        picked = True
+                        break
+                except Exception:
+                    continue
+            # 填规格值: 找该维度的输入框(常见 placeholder 含"规格值/输入规格")
+            inputs = page.locator("input[placeholder*='规格值'], input[placeholder*='规格'], input[placeholder*='值']")
+            if inputs.count() > 0:
+                for v in vals:
+                    try:
+                        inputs.last.fill(v)
+                        inputs.last.press("Enter")
+                        time.sleep(0.15)
+                    except Exception:
+                        continue
+            # 确定/完成
+            for kw in ("确定", "完成", "添加"):
+                try:
+                    okbtn = page.locator(f"button:has-text('{kw}')")
+                    if okbtn.count() > 0:
+                        okbtn.last.click(timeout=2500)
+                        time.sleep(0.4)
+                        break
+                except Exception:
+                    continue
+            created.append(f"{name}({len(vals)}值)")
+            P(f"  ✓ 规格维度: {name} - {','.join(vals[:6])}")
+        except Exception as e:
+            P(f"  ⚠ 规格维度 {name} 创建失败: {str(e)[:60]}, 跳过")
+    if created:
+        return True, "已创建规格维度: " + ", ".join(created)
+    return False, "规格维度未创建(后台 DOM 不匹配, 请手动在后台添加颜色/尺码)"
+
+
 def _fill_sku_real(page, idx, value, retries=4):
     """JS 写入失败时的真实交互兜底(受控数字组件只认真实键盘事件)。
 
@@ -1190,7 +1293,7 @@ def _fill_one(page, c, cfg, prog=None, dry_run=True):
         img_ok = False
         img_note = "无图源"
         if main_urls:
-            main_paths = _download_many(main_urls, len(main_urls), P, max_bytes)
+            main_paths = _download_many(main_urls, len(main_urls), P, max_bytes, clean_wm=bool(cfg.get("remove_watermark", True)))
             P(f"  主图: 候选 {len(main_urls)} 张, 合规下载成功 {len(main_paths)} 张")
             ok, d = _upload_by(page, S_CAROUSEL, main_paths, P)
             img_ok, img_note = ok, d
@@ -1281,7 +1384,7 @@ def _fill_one(page, c, cfg, prog=None, dry_run=True):
 
         # --- 详情图: 合并全部主图 + 详情图(不再丢首图), 按平台 50 张上限合规上传 ---
         if detail_urls:
-            paths = _download_many(detail_urls, len(detail_urls), P, max_bytes)
+            paths = _download_many(detail_urls, len(detail_urls), P, max_bytes, clean_wm=bool(cfg.get("remove_watermark", True)))
             P(f"  详情图: 候选 {len(detail_urls)} 张, 合规下载成功 {len(paths)} 张")
             P(f"  图片来源: {img_summary}")
             ok, d = _upload_by(page, S_DETAIL, paths, P)
@@ -1297,6 +1400,41 @@ def _fill_one(page, c, cfg, prog=None, dry_run=True):
             (r["filled"] if ok else r["missing"]).append(f"详情图({note})")
         else:
             r["missing"].append("详情图(无图源)")
+
+        # --- 辅助图: 白底图 + 长图(搜索/推荐流量位, 不传会被判辅助图缺失) ---
+        if main_paths and cfg.get("upload_aux_images", True):
+            try:
+                from PIL import Image
+                import pdd_images
+                base_im = Image.open(main_paths[0]).convert("RGB")
+                aux = pdd_images.make_aux(base_im, size=800)
+                adir = os.path.join(tempfile.gettempdir(),
+                                    "pdd_aux_%s" % (c.get("item_id", "x")))
+                os.makedirs(adir, exist_ok=True)
+                wp = os.path.join(adir, "white_bg.jpg")
+                lp = os.path.join(adir, "long.jpg")
+                aux["white_bg"].save(wp, quality=92)
+                aux["long"].save(lp, quality=92)
+                for label, sel, path in (("白底图", S_WHITE_BG, wp), ("长图", S_LONG_IMG, lp)):
+                    if page.locator(sel).count() > 0:
+                        ok_a, d_a = _upload_by(page, sel, [path], P)
+                        (r["filled"] if ok_a else r["missing"]).append(
+                            f"辅助图-{label}({d_a})")
+                    else:
+                        r["missing"].append(f"辅助图-{label}(后台无上传控件)")
+            except Exception as e:
+                r["missing"].append(f"辅助图(生成/上传失败: {str(e)[:60]})")
+        elif not cfg.get("upload_aux_images", True):
+            P("  辅助图: 配置 upload_aux_images=false, 跳过")
+        else:
+            r["missing"].append("辅助图(无主图可生成)")
+
+        # --- 规格维度: 从采集的 sku_dims 自动建颜色/尺码(内衣类必需) ---
+        if cfg.get("auto_create_sku_dims", True):
+            dim_ok, dim_note = _ensure_sku_dims(page, c, cfg, P)
+            (r["filled"] if dim_ok else r["missing"]).append("规格维度(" + dim_note + ")")
+            if dim_ok:
+                time.sleep(0.6)   # 等后台重建规格表, 再填价库存
 
         # --- 规格与库存表格: 库存 / 拼单价 / 单买价 ---
         rows, n_combos = _sku_rows(c, cfg)
