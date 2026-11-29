@@ -29,9 +29,12 @@ VIOLATION_WORDS = {
 }
 
 # 敏感词(拼多多会审核/限流, 标题里建议改写或剔除)
+# 注意: 内衣/胸罩/文胸/内裤/丝袜 是正常品类词(平台允许销售), 绝不能当敏感词剔除,
+#       否则标题会丢掉商品名 —— 这正是内衣类被驳回"无商品名称"的根因。
+#       真正要剔除的是擦边/低俗词。
 SENSITIVE_WORDS = {
     "乳头", "凸点", "性感", "丰胸", "美乳", "迷情", "私处", "情趣", "媚", "诱惑", "透视",
-    "裸", "内衣", "胸罩", "文胸", "内裤", "丝袜", "女仆", "御姐", "少妇",
+    "裸", "女仆", "御姐", "少妇", "爆乳", "情趣内衣",
 }
 
 # 优质核心品类词白名单(优先作为核心词, 可按品类扩展)
@@ -47,12 +50,28 @@ CORE_WHITELIST = {
     "手机壳", "数据线", "充电线", "耳机", "充电宝", "钢化膜",
     # 服饰
     "打底衫", "打底裤", "连衣裙", "T恤", "卫衣", "外套", "裤子", "裙子",
+    # 内衣/贴身(正常品类词, 必须保留在标题里作为商品名)
+    "内衣", "文胸", "胸罩", "内裤", "三角裤", "平角裤", "蕾丝内衣", "无痕内衣",
+    "塑身衣", "收腹裤", "保暖内衣", "秋衣", "秋裤", "睡衣", "家居服", "丝袜", "袜",
+    "泳衣", "泳装", "比基尼", "背心", "吊带",
+    # 美妆工具
+    "化妆棉", "洗脸巾", "美妆蛋", "粉扑", "化妆刷", "卸妆棉", "洁面巾", "压缩毛巾",
+    "卸妆巾", "棉柔巾", "面膜",
+    # 箱包/日用
+    "手提袋", "收纳袋", "化妆包",
 }
 
 # 绝不作核心词的碎片/歧义词(过碎或属属性/场景)
 CORE_BLACKLIST = {
     "夹子", "卡", "婚纱", "硅胶", "隐形", "吊带", "婚礼", "女孩", "男孩", "娜斯", "贴防",
     "儿童", "女童", "宝宝", "婴儿", "成人", "男士", "女士", "韩国", "中国", "日本",
+}
+
+# 产地/地名噪声词: 绝不能当核心商品名(「汕头特产」等会让标题看起来没有商品名)
+ORIGIN_NOISE = {
+    "汕头", "特产", "汕头特产", "义乌", "广州", "深圳", "杭州", "金华", "温州", "宁波",
+    "青岛", "大连", "成都", "武汉", "苏州", "南京", "东莞", "佛山", "台州", "郑州",
+    "产地", "厂家", "工厂", "源头", "正品", "原单", "同款", "进口", "国产",
 }
 
 # 属性词清洗: 仅保留纯中文 2-6 字(去除括号/数字/标点/英文)
@@ -99,6 +118,11 @@ def extract_words(title: str, attributes: dict = None, sku_specs: list = None, b
                  覆盖权重最高, 会排在属性词最前面优先入标题。
     """
     title = _clean_text(title)
+    # 分词前先剥离营销词, 避免「瓜红+包邮」被 jieba 粘连切成「红包」这类假核心词。
+    # 营销词会在后面单独作为 market 词补回标题, 不丢信息。
+    for mw in sorted(MARKETING_WORDS, key=len, reverse=True):
+        if mw in title:
+            title = title.replace(mw, "")
     tokens = [(w, flag) for w, flag in pseg.cut(title) if len(w) >= 2 and re.match(r"[\u4e00-\u9fa5A-Za-z0-9]+", w)]
 
     core_cand, attr_from_title, market = set(), set(), set()
@@ -130,9 +154,16 @@ def extract_words(title: str, attributes: dict = None, sku_specs: list = None, b
                 attr_from_title.add(w)
 
     # 核心词: 白名单优先, 排除黑名单/敏感/碎片; 取最具代表性的前若干
+    # 修复: 有白名单命中时不再混入 rest —— 否则「汕头/特产/软软」等噪声会挤掉真品类词,
+    #       导致标题看起来「没有商品名称」。
     in_white = [w for w in core_cand if w in CORE_WHITELIST]
     rest = [w for w in core_cand if w not in CORE_WHITELIST and w not in CORE_BLACKLIST]
-    core = sorted(in_white + rest, key=len, reverse=True)[:4]
+    if in_white:
+        core = sorted(in_white, key=len, reverse=True)[:4]
+    else:
+        # 无白名单命中: 产地/地名/特产等噪声词不得当商品名, 剔除后再取
+        rest = [w for w in rest if w not in ORIGIN_NOISE and w not in MODIFIER_BLACKLIST]
+        core = sorted(rest, key=len, reverse=True)[:4]
 
     # 属性词补充: 1688 attributes(只取有价值键的值, 清洗为纯中文2-6字)
     # 属性词补充: 1688 attributes(只取有价值键的值, 清洗为纯中文2-6字)
