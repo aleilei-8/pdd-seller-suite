@@ -68,6 +68,49 @@ def _selftest():
     return 0
 
 
+def _fix_taskbar_window(root):
+    """让任务栏按钮一定绑定到 Tk 主窗口, 而不是被隐藏的控制台窗口。
+
+    PDDWorkbench.spec 必须 console=True(Playwright driver 依赖控制台句柄),
+    启动器又用 SW_HIDE 把控制台藏起来。Windows 仍会给这个隐藏控制台保留一个
+    应用窗口, 于是最小化后点任务栏会去恢复控制台 —— 表现为「界面出不来」。
+    这里把控制台标记为 WS_EX_TOOLWINDOW(不进任务栏), 把 Tk 主窗口标记为
+    WS_EX_APPWINDOW(强制进任务栏), 两者互不抢焦点。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        k = ctypes.windll.kernel32
+        gwl_exstyle = -20
+        ws_ex_toolwindow = 0x00000080
+        ws_ex_appwindow = 0x00040000
+
+        raw = root.winfo_id()
+        hwnd = int(str(raw), 0) if str(raw).lstrip("-").isdigit() else int(str(raw), 16)
+        # customtkinter 的 winfo_id() 可能返回内部子窗口; 任务栏绑定的是 GA_ROOT
+        hwnd = u.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT
+        ex = u.GetWindowLongW(hwnd, gwl_exstyle)
+        u.SetWindowLongW(hwnd, gwl_exstyle,
+                         (ex | ws_ex_appwindow) & ~ws_ex_toolwindow)
+
+        console = k.GetConsoleWindow()
+        if console and console != hwnd:
+            ex = u.GetWindowLongW(console, gwl_exstyle)
+            # 控制台不再参与任务栏/Alt-Tab, 但仍保留句柄给 Playwright
+            u.SetWindowLongW(console, gwl_exstyle,
+                             (ex & ~ws_ex_appwindow) | ws_ex_toolwindow)
+            u.ShowWindow(console, 0)  # SW_HIDE
+        if os.environ.get("PDD_TASKBAR_DEBUG"):
+            print("TASKBAR_FIX", hwnd, hex(u.GetWindowLongW(hwnd, gwl_exstyle)),
+                  "console", console)
+    except Exception as e:
+        # 样式修正失败不应阻断启动; 最坏情况退回旧行为
+        if os.environ.get("PDD_TASKBAR_DEBUG"):
+            print("TASKBAR_FIX_FAIL", repr(e))
+
+
 def _fatal(exc):
     """启动失败时把堆栈写到包内 data, 并弹窗, 避免隐藏窗口下静默失败。"""
     txt = "拼多多工作台启动失败:\n" + "".join(
@@ -99,6 +142,11 @@ if __name__ == "__main__":
             sys.exit(_fatal(e))
     try:
         from gui import Workbench
-        Workbench().mainloop()
+        app = Workbench()
+        _fix_taskbar_window(app)
+        # customtkinter 会在 after(0) 里再 deiconify 一次, 可能覆盖刚设的扩展样式;
+        # 主循环启动后再补一次, 确保任务栏绑定的是 Tk 主窗口。
+        app.after(300, lambda: _fix_taskbar_window(app))
+        app.mainloop()
     except Exception as e:
         sys.exit(_fatal(e))
