@@ -22,13 +22,18 @@ hidden = [
     "ai_assistant", "monitor", "ad_roi", "finance", "competitor",
     "compliance", "active_words", "cs_scripts", "cs_qa", "cs_aftersales", "cs_sla",
     "daily_brief", "listing_audit", "text_menu", "temu", "temu_images", "pdd_images",
+    "ocr_watermark", "onnxruntime",
     # 图像去水印/抠白底依赖 numpy(之前误排除导致打包态图片功能不可用)
     "numpy", "numpy.core", "numpy._core",
 ]
 
 datas = []
 binaries = []
-for _pkg in ("customtkinter", "jieba", "playwright"):
+# 离线 OCR 模型必须随包携带, 否则打包态水印识别会静默降级
+_OCR_MODEL = os.path.join(SPECPATH, "assets", "ocr", "PP-OCRv6_rec_small.onnx")
+if os.path.isfile(_OCR_MODEL):
+    datas.append((_OCR_MODEL, os.path.join("assets", "ocr")))
+for _pkg in ("customtkinter", "jieba", "playwright", "onnxruntime"):
     _d, _b, _h = collect_all(_pkg)
     datas += _d
     binaries += _b
