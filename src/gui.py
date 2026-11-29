@@ -40,6 +40,7 @@ import models
 import pricing
 import loader
 import selector
+import score_tiers
 import listing
 import orders as orders_mod
 import analysis
@@ -70,6 +71,29 @@ ctk.set_default_color_theme("blue")
 # 等级配色
 GRADE_COLORS = {"强烈推荐": "#0f9d58", "可上架": "#2563eb",
                 "谨慎": "#e0820c", "淘汰": "#dd4444", "": "#6d7d99"}
+
+
+def _tier_colors():
+    """档次颜色以本地配置为准(兼容旧 GRADE_COLORS)。"""
+    c = {t["label"]: t["color"] for t in score_tiers.load_tiers()}
+    c.update(GRADE_COLORS)   # 内置档名兜底
+    return c
+
+
+def _tier_rank(label):
+    for i, t in enumerate(score_tiers.load_tiers()):
+        if t["label"] == label:
+            return i
+    return 99
+
+
+def _tier_filter_values():
+    return ["全部"] + [t["label"] for t in score_tiers.load_tiers()]
+
+
+def _tier_listing_values():
+    return (_tier_filter_values()
+            + ["仅推荐上架", "仅不鼓励上架"])
 
 # ======================= 统一设计系统 (v2 视觉重构) =======================
 UI_BG       = "#f4f7fc"   # 窗口/内容区底色
@@ -165,7 +189,7 @@ class Table:
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         self.tree.tag_configure("alt", background="#f4f8ff")
-        for _g, _c in GRADE_COLORS.items():
+        for _g, _c in _tier_colors().items():
             self.tree.tag_configure(_g, foreground=_c)
 
     def clear(self):
@@ -173,7 +197,8 @@ class Table:
             self.tree.delete(r)
 
     def add(self, values, tag=None):
-        self.tree.insert("", "end", values=values, tags=(tag or "",))
+        tags = tag if isinstance(tag, (tuple, list)) else (tag or "",)
+        self.tree.insert("", "end", values=values, tags=tuple(tags))
 
     def rows(self):
         return [self.tree.item(r)["values"] for r in self.tree.get_children()]
@@ -1503,11 +1528,26 @@ class Workbench(ctk.CTk):
         self._btn(top, "采集1688链接", self._open_collector, "purple", 124)
         self._btn(top, "抓推流词并优化", self._fetch_suggest, "purple", 134)
         self._btn(top, "刷新评分", self._render_select, "green", 96)
+        self._btn(top, "档次设置", self._open_tier_dialog, "ghost", 92)
         self._hint(f, "提示：导入后自动评分；「抓推流词并优化」会抓取拼多多下拉词并改进标题。"
-                      "表格可上下/左右滚动，单击一行查看该商品明细。", "info")
-        self._section_label(f, "② 选品评分结果", "等级颜色区分推荐度，单击行查看详情", "green")
-        cols = ["等级", "综合分", "商品ID", "标题", "成本", "建议售价", "单件净利", "净利率%", "类目"]
-        self.t_select = Table(f, cols, widths=[76, 68, 104, 330, 68, 84, 84, 70, 82], height=13)
+                      "表格按档次和分数排序，可筛选档次，单击一行查看该商品明细。", "info")
+        self._section_label(f, "② 选品评分结果（按档次分组）", "颜色区分档次，末列标明推荐/不鼓励上架", "green")
+
+        filt = ctk.CTkFrame(f, fg_color="transparent")
+        filt.pack(fill="x", padx=14, pady=(2, 2))
+        ctk.CTkLabel(filt, text="档次筛选", font=F(11, True),
+                     text_color=UI_MUTED).pack(side="left", padx=(0, 6))
+        self.select_tier_filter = ctk.CTkComboBox(
+            filt, width=150, height=30, font=F(11),
+            values=_tier_filter_values(), command=lambda _v: self._render_select())
+        self.select_tier_filter.pack(side="left", padx=(0, 10))
+        self.select_summary = ctk.CTkLabel(
+            filt, text="各档数量：—", font=F(11), text_color=UI_MUTED, anchor="w")
+        self.select_summary.pack(side="left", fill="x", expand=True)
+
+        cols = ["等级", "综合分", "商品ID", "标题", "成本", "建议售价", "单件净利", "净利率%", "类目", "上架建议"]
+        self.t_select = Table(f, cols,
+                              widths=[76, 68, 104, 300, 68, 84, 84, 70, 82, 104], height=12)
         self.t_select.frame.pack(fill="both", expand=False, padx=14, pady=(2, 4))
         self.t_select.tree.bind("<<TreeviewSelect>>", self._on_select_row)
         self.select_detail = self._info_card(f, "👆 在上面表格单击任一行，这里会显示该商品的完整评分依据与明细。")
@@ -1557,22 +1597,116 @@ class Workbench(ctk.CTk):
 
     def _render_select(self):
         self.t_select.clear()
-        for i, p in enumerate(self.products):
-            s = selector.score_product(p, self.config)
-            p.score = s
-            g = s["grade"]
+        tiers = score_tiers.load_tiers()
+
+        # 先统一打分，保证筛选、排序、汇总都用同一份分数
+        for p in self.products:
+            p.score = selector.score_product(p, self.config)
+
+        self.select_summary.configure(
+            text="各档数量：" + score_tiers.summary(
+                self.products, lambda p: (p.score or {}).get("total", 0), tiers))
+
+        wanted = self.select_tier_filter.get() if hasattr(self, "select_tier_filter") else "全部"
+        rows = []
+        for p in self.products:
+            s = p.score
+            tier = score_tiers.classify(s["total"], tiers)
+            if wanted != "全部" and tier["label"] != wanted:
+                continue
+            rows.append((_tier_rank(tier["label"]), -float(s["total"]), p, s, tier))
+        rows.sort(key=lambda x: (x[0], x[1]))
+
+        for i, (_rank, _neg, p, s, tier) in enumerate(rows):
+            g = tier["label"]
+            tags = (g, "alt") if i % 2 else (g,)
             self.t_select.add([
                 g, s["total"], p.item_id, p.title[:40], s["cost"],
                 s["suggest_price"], s["net_profit"], s["net_margin"], s["category"],
-            ], tag=("alt" if i % 2 else ""))
-            # 等级色标
+                tier["advice"] or ("推荐上架" if tier["recommend"] else "不鼓励上架"),
+            ], tag=tags)
         self._color_grades(self.t_select)
 
     def _color_grades(self, tbl):
+        colors = _tier_colors()
         for it in tbl.tree.get_children():
             g = tbl.tree.item(it)["values"][0]
-            c = GRADE_COLORS.get(g, "#666")
-            tbl.tree.tag_configure(g, foreground=c)
+            tbl.tree.tag_configure(str(g), foreground=colors.get(str(g), "#666"))
+
+    def _open_tier_dialog(self):
+        """编辑评分档次：名称 / 最低分 / 上架建议 / 是否推荐。"""
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("评分档次设置")
+        dlg.geometry("620x520")
+        dlg.minsize(580, 460)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        ctk.CTkLabel(dlg, text="按综合分从高到低排列；最后一档自动作为 0 分兜底。",
+                     font=F(12), text_color=UI_MUTED).pack(anchor="w", padx=18, pady=(14, 6))
+        box = ctk.CTkScrollableFrame(dlg, fg_color=UI_SOFT)
+        box.pack(fill="both", expand=True, padx=18, pady=4)
+
+        tiers = score_tiers.load_tiers()
+        vars_list = []
+        for idx, t in enumerate(tiers):
+            row = ctk.CTkFrame(box, fg_color=UI_CARD, corner_radius=10,
+                               border_width=1, border_color=UI_BORDER)
+            row.pack(fill="x", padx=6, pady=6)
+            head = ctk.CTkFrame(row, fg_color="transparent")
+            head.pack(fill="x", padx=10, pady=(8, 2))
+            ctk.CTkLabel(head, text=f"档次 {idx + 1}", font=F(12, True),
+                         text_color=t["color"]).pack(side="left")
+
+            line = ctk.CTkFrame(row, fg_color="transparent")
+            line.pack(fill="x", padx=10, pady=3)
+            ctk.CTkLabel(line, text="名称", width=52, font=F(11),
+                         text_color=UI_MUTED).pack(side="left")
+            e_name = ctk.CTkEntry(line, width=120, font=F(11))
+            e_name.insert(0, t["label"]); e_name.pack(side="left", padx=(0, 10))
+            ctk.CTkLabel(line, text="最低分", width=58, font=F(11),
+                         text_color=UI_MUTED).pack(side="left")
+            e_min = ctk.CTkEntry(line, width=70, font=F(11))
+            e_min.insert(0, str(int(t["min"]))); e_min.pack(side="left", padx=(0, 10))
+            ctk.CTkLabel(line, text="建议", width=40, font=F(11),
+                         text_color=UI_MUTED).pack(side="left")
+            e_advice = ctk.CTkEntry(line, width=150, font=F(11))
+            e_advice.insert(0, t["advice"]); e_advice.pack(side="left", padx=(0, 10))
+            var_rec = ctk.BooleanVar(value=bool(t["recommend"]))
+            ctk.CTkCheckBox(line, text="推荐上架", variable=var_rec,
+                            font=F(11)).pack(side="left")
+            vars_list.append((t["key"], e_name, e_min, e_advice, var_rec, t["color"]))
+
+        def do_save():
+            new = []
+            for key, e_name, e_min, e_advice, var_rec, color in vars_list:
+                try:
+                    mn = float(e_min.get())
+                except ValueError:
+                    messagebox.showerror("参数错误", "最低分必须是数字", parent=dlg)
+                    return
+                new.append({"key": key, "label": e_name.get().strip() or key,
+                            "min": mn, "advice": e_advice.get().strip(),
+                            "recommend": bool(var_rec.get()), "color": color})
+            score_tiers.save_tiers(new)
+            self.select_tier_filter.configure(values=_tier_filter_values())
+            self.select_tier_filter.set("全部")
+            if hasattr(self, "listing_tier_combo"):
+                self.listing_tier_combo.configure(values=_tier_listing_values())
+                self.listing_tier_combo.set("全部")
+            self._render_select()
+            if hasattr(self, "t_listing") and self._listings:
+                self._render_listing_table()
+            self._set_status("评分档次已保存，评分页/上架清单已按新档次刷新")
+            dlg.destroy()
+
+        btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        btns.pack(fill="x", padx=18, pady=12)
+        ctk.CTkButton(btns, text="保存并应用", width=130, font=F(12),
+                      command=do_save).pack(side="right", padx=6)
+        ctk.CTkButton(btns, text="取消", width=90, font=F(12),
+                      command=dlg.destroy).pack(side="right", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
 
     def _on_select_row(self, ev):
         v = self.t_select.selected()
@@ -2261,35 +2395,102 @@ class Workbench(ctk.CTk):
         self._btn(g1, "生成上架清单", self._gen_listing, "blue", 130)
         self._btn(g1, "导出CSV", self._export_listing, "ghost", 96)
 
-        g2 = self._section(f, "② 发布到拼多多", "按上架清单逐条填写商家后台发布表单", "purple")
+        g2 = self._section(f, "② 发布到拼多多", "支持单条 / 多条 / 全部 / 按评分档次上架", "purple")
         self._btn(g2, "发布配置", self._open_publish_config_dialog, "purple", 100)
-        self._btn(g2, "一键发布到拼多多", self._open_publish_dialog, "blue", 154)
+        self._btn(g2, "单条上架", self._publish_single, "ghost", 92)
+        self._btn(g2, "多条上架", self._publish_multi, "green", 92)
+        self._btn(g2, "全部上架", self._publish_all, "blue", 92)
+        self.listing_tier_combo = ctk.CTkComboBox(
+            g2, width=140, height=32, font=F(11), values=_tier_listing_values())
+        self.listing_tier_combo.set("全部")
+        self.listing_tier_combo.pack(side="left", padx=(8, 4), pady=7)
+        self._btn(g2, "按档次上架", self._publish_by_tier, "purple", 108)
 
-        self._hint(f, "发布时会填写：标题 / 轮播主图 / 详情图 / 规格价与库存 / 运费模板；"
-                      "双击表格行可查看该商品的数据概览。", "info")
-        self._section_label(f, "③ 上架候选清单", "末列显示该商品已采集到的资料概况", "green")
+        self._hint(f, "默认只填写表单不提交，务必在浏览器里核对后再点提交；"
+                      "按住 Ctrl/Shift 可多选行，双击行查看该商品资料概况。", "info")
+        self._section_label(f, "③ 上架候选清单（按评分档次分组）", "末列显示该商品已采集到的资料概况", "green")
         self.listing_path = ""
         self.t_listing = Table(
-            f, ["商品ID", "优化标题", "进货", "进货运费", "发货", "建议售价", "净利", "净利率%", "资料概况"],
-            widths=[98, 280, 64, 82, 64, 84, 74, 70, 210], height=12)
+            f, ["档次", "综合分", "上架建议", "商品ID", "优化标题", "进货",
+                "进货运费", "发货", "建议售价", "净利", "净利率%", "资料概况"],
+            widths=[76, 64, 92, 98, 240, 64, 82, 64, 84, 74, 70, 190], height=12)
         self.t_listing.frame.pack(fill="both", expand=False, padx=14, pady=(2, 12))
+        self.t_listing.tree.configure(selectmode="extended")
         self.t_listing.tree.bind("<Double-1>", lambda e: self._show_listing_detail())
         self._listings = []
+        self._listing_rows = []
 
     def _gen_listing(self):
         if not self.products:
             self._set_status("请先导入 1688 货源")
             return
+        # 清单生成前统一评分，确保档次字段随清单一起带出
+        for p in self.products:
+            if not p.score:
+                p.score = selector.score_product(p, self.config)
         self._listings = listing.build_listings(self.products, self.config, self.terms_map)
+        self._render_listing_table()
+        self._set_status(f"已生成 {len(self._listings)} 条上架候选（按评分档次分组，双击行可查看资料）")
+
+    def _render_listing_table(self):
+        """按档次 + 分数排序渲染清单，并保持表格行与 _listing_rows 一一对应。"""
         self.t_listing.clear()
-        for i, c in enumerate(self._listings):
+        ordered = sorted(
+            self._listings,
+            key=lambda c: (_tier_rank(c.grade or c.tier_key), -float(c.score_total or 0)))
+        self._listing_rows = list(ordered)
+        for i, c in enumerate(ordered):
             brief = (f"主图{len(c.images or [])} 详情{len(c.detail_images or [])} "
                      f"SKU{len(c.sku_combos or [])} 属性{len(c.attributes or {})}")
-            self.t_listing.add([c.item_id, c.title[:40], c.cost_price, c.inbound_shipping,
-                                c.outbound_shipping, c.suggest_price, c.net_profit, c.net_margin,
-                                brief],
-                               tag=("alt" if i % 2 else ""))
-        self._set_status(f"已生成 {len(self._listings)} 条上架候选（双击行可查看资料）")
+            advice = c.tier_advice or ("推荐上架" if c.recommend else "不鼓励上架")
+            tags = (c.grade, "alt") if i % 2 else (c.grade,)
+            self.t_listing.add([c.grade, c.score_total, advice, c.item_id, c.title[:40],
+                                c.cost_price, c.inbound_shipping, c.outbound_shipping,
+                                c.suggest_price, c.net_profit, c.net_margin, brief],
+                               tag=tags)
+        self._color_grades(self.t_listing)
+
+    # ---------- 选择性发布 ----------
+    def _publish_subset(self, items, label):
+        items = list(items or [])
+        if not items:
+            messagebox.showinfo("无可发布商品", f"{label}：没有符合条件的商品。")
+            return
+        self._open_publish_dialog(candidates=items, label=label)
+
+    def _publish_single(self):
+        sel = self.t_listing.tree.selection()
+        if len(sel) != 1:
+            messagebox.showinfo("单条上架", "请恰好选中 1 行商品。")
+            return
+        c = self._listing_rows[self.t_listing.tree.index(sel[0])]
+        self._publish_subset([c], f"单条上架 · {c.item_id}")
+
+    def _publish_multi(self):
+        sel = self.t_listing.tree.selection()
+        if not sel:
+            messagebox.showinfo("多条上架", "请先按住 Ctrl/Shift 选中多行商品。")
+            return
+        items = [self._listing_rows[self.t_listing.tree.index(i)] for i in sel]
+        self._publish_subset(items, f"多条上架 · {len(items)} 条")
+
+    def _publish_all(self):
+        self._publish_subset(self._listing_rows, f"全部上架 · {len(self._listing_rows)} 条")
+
+    def _publish_by_tier(self):
+        if not self._listing_rows:
+            messagebox.showinfo("按档次上架", "请先生成上架清单。")
+            return
+        choice = self.listing_tier_combo.get()
+        if choice == "仅推荐上架":
+            items = [c for c in self._listing_rows if c.recommend]
+        elif choice == "仅不鼓励上架":
+            items = [c for c in self._listing_rows if not c.recommend]
+        elif choice == "全部":
+            items = list(self._listing_rows)
+        else:
+            items = [c for c in self._listing_rows if c.grade == choice]
+        self._publish_subset(items, f"按档次上架 · {choice}（{len(items)} 条）")
 
     def _export_listing(self):
         if not self._listings:
@@ -2450,9 +2651,9 @@ class Workbench(ctk.CTk):
             idx = self.t_listing.tree.index(sel[0])
         except Exception:
             return
-        if not (0 <= idx < len(self._listings)):
+        if not (0 <= idx < len(self._listing_rows)):
             return
-        c = self._listings[idx]
+        c = self._listing_rows[idx]
         dlg = ctk.CTkToplevel(self)
         dlg.configure(fg_color=UI_BG)
         dlg.title(f"商品资料 · {c.item_id}")
@@ -3052,14 +3253,15 @@ class Workbench(ctk.CTk):
     # ===== 一键发布到拼多多: 独立进度弹窗 =====
 
 
-    def _open_publish_dialog(self):
-        if not self._listings:
+    def _open_publish_dialog(self, candidates=None, label=""):
+        items = list(candidates if candidates is not None else self._listings)
+        if not items:
             self._set_status("请先在『上架导出』点『生成上架清单』，再发布")
             messagebox.showinfo("提示", "上架清单为空。请先点『生成上架清单』生成候选，再发布到拼多多。")
             return
         dlg = ctk.CTkToplevel(self)
         dlg.configure(fg_color=UI_BG)
-        dlg.title("一键发布到拼多多")
+        dlg.title(f"一键发布到拼多多 · {label}" if label else "一键发布到拼多多")
         # 弹窗曾被内容撑到 950px 而屏幕只有 864px, 底部按钮区被挤出可视范围,
         # 用户点不到「开始发布」→ 一直停在「等待开始」也不会弹浏览器。
         # 这里按屏幕高度限高并靠上居中, 同时把按钮区固定到窗口底部。
@@ -3148,7 +3350,7 @@ class Workbench(ctk.CTk):
         txt.pack(fill="both", expand=True, padx=18, pady=(0, 6))
         txt.insert("0.0", "（等待开始…）" + chr(10))
 
-        total = len(self._listings)
+        total = len(items)
         state = {"alive": True, "done": False, "result": None, "total": total,
                  "started": False}
 
@@ -3157,6 +3359,9 @@ class Workbench(ctk.CTk):
                 status.configure(text=s)
             except Exception:
                 pass
+
+        if label:
+            set_status(f"{label} · 共 {total} 条。默认只预览不提交，核对后再勾选真实发布。")
 
         def log(s):
             try:
@@ -3280,7 +3485,7 @@ class Workbench(ctk.CTk):
             self._busy_label = "一键发布"
             threading.Thread(target=self._run_publish_thread,
                              args=(state, set_status, bar, log, on_done, on_err,
-                                   dry_run, limit),
+                                   dry_run, limit, items),
                              daemon=True).start()
 
         def do_ok():
@@ -3310,7 +3515,7 @@ class Workbench(ctk.CTk):
 
 
     def _run_publish_thread(self, state, set_status, bar, log, on_done, on_err,
-                            dry_run, limit):
+                            dry_run, limit, items=None):
         try:
             import pdd_publish
 
@@ -3332,7 +3537,7 @@ class Workbench(ctk.CTk):
             # publish() 在浏览器关闭前通过 on_result 交付结果(仅一次)。
             # 这里不再重复调用 on_done: 否则「重新发布」后, 上一轮线程迟到返回时
             # 会把新一轮「发布中…」的界面覆盖成「完成」。异常兜底仍由 on_err 处理。
-            pdd_publish.publish(headless=False, candidates=self._listings,
+            pdd_publish.publish(headless=False, candidates=items or self._listings,
                                 progress=prog, dry_run=dry_run, limit=limit,
                                 on_result=on_result)
         except Exception as e:
