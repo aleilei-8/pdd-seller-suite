@@ -11,6 +11,7 @@ selector.py —— 选品评分器(接入运费感知定价引擎)
 """
 from models import Product
 from pricing import PricingConfig, suggest_price, commission_rate_for
+from score_tiers import classify
 
 
 def _demand_level(sale_text: str) -> float:
@@ -78,14 +79,8 @@ def score_product(p: Product, config: PricingConfig = None, weight_kg: float = 0
 
     total = profit_score * 0.45 + demand_score * 0.30 + risk_score * 0.25
 
-    if total >= 75:
-        grade = "强烈推荐"
-    elif total >= 60:
-        grade = "可上架"
-    elif total >= 45:
-        grade = "谨慎"
-    else:
-        grade = "淘汰"
+    tier = classify(total)
+    grade = tier["label"]
 
     if net_profit < 2:
         notes.append(f"预估单件净利仅¥{net_profit:.2f}, 利润薄(目标净利率{config.target_net_margin*100:.0f}%)")
@@ -112,6 +107,9 @@ def score_product(p: Product, config: PricingConfig = None, weight_kg: float = 0
         "risk_score": round(risk_score, 1),
         "total": round(total, 1),
         "grade": grade,
+        "tier_key": tier["key"],
+        "tier_advice": tier["advice"],
+        "recommend": tier["recommend"],
         "notes": notes,
     }
 
