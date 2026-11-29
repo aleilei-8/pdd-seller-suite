@@ -70,6 +70,7 @@ DEFAULT_CFG = {
                                 # 注: 实际能填多少行仍取决于 PDD 后台已添加的规格行数
     "image_max_bytes": 8388608, # 单张图片大小上限 8MB, 超了跳过
     "remove_watermark": True,   # 本地去除 1688/淘宝平台水印(不伪造来源), 处理后需人工复核
+    "ocr_watermark": True,      # OCR 识别水印文字(1688/淘宝/阿里巴巴等), 不可用时自动回退纹理检测
     "upload_aux_images": True,  # 上传辅助图(白底图/长图), 搜索/推荐流量位所需
     "auto_create_sku_dims": True,  # 从 sku_dims 自动建颜色/尺码规格; 失败会明确报错跳过
     "price_source": "sku",      # sku=按每款反算价 / single=统一用 suggest_price
@@ -201,7 +202,7 @@ def _download_image(url: str, dest_dir: str, max_bytes: int = 8388608) -> str:
     return path
 
 
-def _download_many(urls, limit, prog=None, max_bytes=8388608, clean_wm=False):
+def _download_many(urls, limit, prog=None, max_bytes=8388608, clean_wm=False, use_ocr=True):
     """遍历全部候选 URL, 直到凑够 limit 张可用图片; 单张失败自动跳过并试下一张。
 
     clean_wm=True: 下载后做本地去水印(去第三方平台水印, 不伪造来源); 处理失败回退原图。
@@ -218,7 +219,7 @@ def _download_many(urls, limit, prog=None, max_bytes=8388608, clean_wm=False):
                     from PIL import Image
                     import pdd_images
                     im = Image.open(p).convert("RGB")
-                    clean, info = pdd_images.clean_watermark(im)
+                    clean, info = pdd_images.clean_watermark(im, use_ocr=use_ocr)
                     if info.get("changed"):
                         cp = os.path.join(tempfile.gettempdir(),
                                           "pdd_clean_%d.jpg" % (int(time.time() * 1000000)))
@@ -693,9 +694,23 @@ def _page_stage(page):
     blob = (t or "") + " " + (raw or "")
     if not blob.strip():
         return "unknown"
-    # step2 优先: 运费模板/商品规格/单买价/商品详情 等只在完整表单出现
+    # step2 优先: 文字线索必须配合真实表单控件, 否则商品列表页的搜索项
+    # (『商品规格』筛选/发布入口文案)会被误判成完整表单, 导致跳过第1步。
     if any(k in blob for k in _STEP2_KEYS):
-        return "step2"
+        try:
+            has_form = page.locator(S_FREIGHT).count() > 0
+            if not has_form:
+                # 列表页也有 beast-core-table 行, 不能只按表格行判定;
+                # 必须看到可见的商品标题输入框才算完整表单。
+                try:
+                    title_input = page.locator(S_TITLE)
+                    has_form = title_input.count() > 0 and title_input.first.is_visible()
+                except Exception:
+                    has_form = False
+            if has_form:
+                return "step2"
+        except Exception:
+            pass
     if "商品标题" in blob and any(k in blob for k in ("下一步", "完善商品信息")):
         return "step1"
     if "发布新商品" in blob and "上传图片" in blob:
@@ -1026,12 +1041,56 @@ def _fill_freight(page, cfg, prog=None):
     return False, f"运费模板({pk.get('reason')}; 默认卡片: {', '.join(st.get('options') or [])})"
 
 
-def _ensure_sku_dims(page, c, cfg, prog=None):
-    """按 sku_dims 在拼多多后台创建规格维度(颜色/尺码)。
+_SIZE_ALIAS = {"XXL": "2XL", "XXXL": "3XL", "XXXXL": "4XL", "XS": "XS"}
 
-    后台规则: 最多 2 个规格类型; 每个维度可添加若干值(颜色还可配图)。
-    若后台已有规格行则不重复添加, 避免把表搞乱。
-    返回 (ok: bool, note: str)。全部操作尽力而为, 失败如实回报。
+
+def _norm_size(v: str) -> str:
+    s = str(v or "").strip().upper()
+    return _SIZE_ALIAS.get(s, s)
+
+
+_SPEC_STATE_JS = r"""() => {
+  const box = document.querySelector('#newSpec');
+  if (!box) return {has_box:false};
+  const color = Array.from(box.querySelectorAll('.package-container.color input[placeholder="选择或输入主色"]'))
+    .map(e => (e.value || '').trim()).filter(Boolean);
+  const checked = Array.from(box.querySelectorAll('input[type=checkbox]'))
+    .filter(e => e.checked)
+    .map(e => ((e.closest('label') && e.closest('label').innerText) || '').trim())
+    .filter(Boolean);
+  const custom = Array.from(box.querySelectorAll('input[placeholder="自定义尺码"]'))
+    .map(e => (e.value || '').trim()).filter(Boolean);
+  return {has_box:true, color:color, checked:checked, custom:custom,
+          rows:document.querySelectorAll('[data-testid="beast-core-table-body-tr"]').length};
+}"""
+
+_SPEC_PICK_SIZE_JS = r"""(vals) => {
+  const box = document.querySelector('#newSpec');
+  if (!box) return {ok:false, reason:'无 #newSpec'};
+  const picked=[], missed=[];
+  for (const v of vals) {
+    const label = Array.from(box.querySelectorAll('label'))
+      .find(l => ((l.innerText || '').trim() === v));
+    const input = label && label.querySelector('input[type=checkbox]');
+    if (input) {
+      if (!input.checked) input.click();
+      picked.push(v);
+    } else {
+      missed.push(v);
+    }
+  }
+  return {ok:true, picked:picked, missed:missed};
+}"""
+
+
+def _ensure_sku_dims(page, c, cfg, prog=None):
+    """按 sku_dims 在拼多多后台创建规格维度(颜色分类/尺码)。
+
+    真实后台(2026-11-29 已登录验证)不是『添加规格类型』弹窗, 而是 #newSpec 里
+    预置的颜色/尺码 property 容器: 颜色填「选择或输入主色」, 尺码勾选标准尺码
+    复选框或填「自定义尺码」, 最后点 data-tracking-viewid=generate_spect 生成 SKU 行。
+
+    返回 (ok: bool, note: str)。操作失败如实回报, 不阻断其余流程。
     """
     def P(m):
         if prog:
@@ -1041,66 +1100,104 @@ def _ensure_sku_dims(page, c, cfg, prog=None):
     if not dims:
         return False, "无规格维度数据(源站未采集到颜色/尺码)"
 
-    # 只取前 2 个维度(平台上限), 每个维度最多 30 个值
-    dims = dims[:2]
-    add_btn = page.locator("button:has-text('添加规格类型')")
-    try:
-        n_add = add_btn.count()
-    except Exception:
-        n_add = 0
-    if not n_add:
-        # 已有规格维度时不再重复创建
-        return False, "后台无『添加规格类型』按钮(可能已有规格, 跳过以免重复)"
-
-    created = []
-    for d in dims:
+    colors, sizes = [], []
+    for d in dims[:2]:
         name = str(d.get("name") or "").strip()
         vals = [str(v.get("name") or "").strip() for v in (d.get("values") or [])]
         vals = [v for v in vals if v][:30]
         if not name or not vals:
             continue
+        if any(k in name for k in ("颜色", "主色", "色")):
+            colors.extend(vals)
+        elif any(k in name for k in ("尺码", "尺寸", "size", "Size")):
+            sizes.extend(_norm_size(v) for v in vals)
+        else:
+            P(f"  ⚠ 规格维度「{name}」非颜色/尺码, 后台无对应容器, 跳过")
+
+    box = page.locator("#newSpec")
+    if box.count() == 0:
+        # 旧版后台兜底: 有『添加规格类型』弹窗时走老逻辑
+        add_btn = page.locator("button:has-text('添加规格类型')")
+        if add_btn.count() == 0:
+            return False, "后台既无 #newSpec 规格容器, 也无『添加规格类型』按钮"
+        P("  ⚠ 命中旧版后台, 尝试『添加规格类型』弹窗")
+        add_btn.first.click(timeout=4000)
+        time.sleep(0.5)
+
+    try:
+        st0 = page.evaluate(_SPEC_STATE_JS) or {}
+    except Exception:
+        st0 = {}
+    rows0 = int(st0.get("rows") or 0)
+
+    done = []
+    try:
+        if colors:
+            cin = page.locator('#newSpec input[placeholder="选择或输入主色"]')
+            n = cin.count()
+            for i, v in enumerate(colors[:10]):
+                if i >= n:
+                    break
+                try:
+                    cin.nth(i).fill(v)
+                    cin.nth(i).press("Enter")
+                    time.sleep(0.35)
+                except Exception as e:
+                    P(f"  ⚠ 颜色「{v}」写入失败: {str(e)[:60]}")
+            done.append(f"颜色 {','.join(colors[:6])}")
+    except Exception as e:
+        P(f"  ⚠ 颜色维度异常: {str(e)[:60]}")
+
+    try:
+        if sizes:
+            r = page.evaluate(_SPEC_PICK_SIZE_JS, sizes) or {}
+            if r.get("picked"):
+                done.append(f"尺码勾选 {','.join(r['picked'][:8])}")
+            missed = r.get("missed") or []
+            if missed:
+                cin = page.locator('#newSpec input[placeholder="自定义尺码"]')
+                if cin.count():
+                    for v in missed[:10]:
+                        try:
+                            cin.last.fill(v)
+                            cin.last.press("Enter")
+                            time.sleep(0.3)
+                        except Exception as e:
+                            P(f"  ⚠ 自定义尺码「{v}」失败: {str(e)[:60]}")
+                    done.append(f"自定义尺码 {','.join(missed[:6])}")
+                else:
+                    P(f"  ⚠ 尺码 {','.join(missed[:6])} 无对应标准项且无自定义输入框")
+    except Exception as e:
+        P(f"  ⚠ 尺码维度异常: {str(e)[:60]}")
+
+    if done:
         try:
-            add_btn.first.click(timeout=4000)
-            time.sleep(0.5)
-            # 弹出规格类型选择: 选自定义/颜色/尺码, 再填值(不同版本 DOM 有差异)
-            # 优先点「颜色」/「尺码」这类现成类型, 否则用输入框自定义
-            picked = False
-            for kw in (name, "自定义", "颜色", "尺码"):
-                try:
-                    opt = page.locator(f"[role=option]:has-text('{kw}'), li:has-text('{kw}'), span:has-text('{kw}')")
-                    if opt.count() > 0:
-                        opt.first.click(timeout=2500)
-                        picked = True
-                        break
-                except Exception:
-                    continue
-            # 填规格值: 找该维度的输入框(常见 placeholder 含"规格值/输入规格")
-            inputs = page.locator("input[placeholder*='规格值'], input[placeholder*='规格'], input[placeholder*='值']")
-            if inputs.count() > 0:
-                for v in vals:
-                    try:
-                        inputs.last.fill(v)
-                        inputs.last.press("Enter")
-                        time.sleep(0.15)
-                    except Exception:
-                        continue
-            # 确定/完成
-            for kw in ("确定", "完成", "添加"):
-                try:
-                    okbtn = page.locator(f"button:has-text('{kw}')")
-                    if okbtn.count() > 0:
-                        okbtn.last.click(timeout=2500)
-                        time.sleep(0.4)
-                        break
-                except Exception:
-                    continue
-            created.append(f"{name}({len(vals)}值)")
-            P(f"  ✓ 规格维度: {name} - {','.join(vals[:6])}")
+            st1 = page.evaluate(_SPEC_STATE_JS) or {}
+            rows1 = int(st1.get("rows") or 0)
+            if rows1 > rows0 and rows1 > 1:
+                P(f"  ✓ 规格值已选, SKU 行自动生成 {rows0}→{rows1}, 跳过『AI添加规格』(避免弹出上传窗)")
+            else:
+                gen = page.locator('#newSpec button[data-tracking-viewid="generate_spect"]')
+                if gen.count():
+                    gen.first.click(timeout=5000)
+                    time.sleep(1.5)
+                    P("  ✓ 已点『AI添加规格』生成 SKU 行")
+                else:
+                    P("  ⚠ 未找到『AI添加规格』按钮, 规格值已填, 请人工确认 SKU 行")
         except Exception as e:
-            P(f"  ⚠ 规格维度 {name} 创建失败: {str(e)[:60]}, 跳过")
-    if created:
-        return True, "已创建规格维度: " + ", ".join(created)
-    return False, "规格维度未创建(后台 DOM 不匹配, 请手动在后台添加颜色/尺码)"
+            P(f"  ⚠ 生成规格行失败: {str(e)[:60]}")
+
+    try:
+        st = page.evaluate(_SPEC_STATE_JS) or {}
+    except Exception:
+        st = {}
+    ok = bool(st.get("color") or st.get("checked") or st.get("custom"))
+    note = ("已创建规格: " + "; ".join(done) +
+            f" [回读 颜色={st.get('color') or []}, 尺码={st.get('checked') or []}, "
+            f"自定义={st.get('custom') or []}, SKU行={st.get('rows', '?')}]") if ok else \
+           ("规格维度未创建(后台 DOM 不匹配): " + "; ".join(done))
+    P(f"  {'✓' if ok else '⚠'} {note}")
+    return ok, note
 
 
 def _fill_sku_real(page, idx, value, retries=4):
@@ -1293,7 +1390,9 @@ def _fill_one(page, c, cfg, prog=None, dry_run=True):
         img_ok = False
         img_note = "无图源"
         if main_urls:
-            main_paths = _download_many(main_urls, len(main_urls), P, max_bytes, clean_wm=bool(cfg.get("remove_watermark", True)))
+            main_paths = _download_many(main_urls, len(main_urls), P, max_bytes,
+                                        clean_wm=bool(cfg.get("remove_watermark", True)),
+                                        use_ocr=bool(cfg.get("ocr_watermark", True)))
             P(f"  主图: 候选 {len(main_urls)} 张, 合规下载成功 {len(main_paths)} 张")
             ok, d = _upload_by(page, S_CAROUSEL, main_paths, P)
             img_ok, img_note = ok, d
@@ -1384,7 +1483,9 @@ def _fill_one(page, c, cfg, prog=None, dry_run=True):
 
         # --- 详情图: 合并全部主图 + 详情图(不再丢首图), 按平台 50 张上限合规上传 ---
         if detail_urls:
-            paths = _download_many(detail_urls, len(detail_urls), P, max_bytes, clean_wm=bool(cfg.get("remove_watermark", True)))
+            paths = _download_many(detail_urls, len(detail_urls), P, max_bytes,
+                                   clean_wm=bool(cfg.get("remove_watermark", True)),
+                                   use_ocr=bool(cfg.get("ocr_watermark", True)))
             P(f"  详情图: 候选 {len(detail_urls)} 张, 合规下载成功 {len(paths)} 张")
             P(f"  图片来源: {img_summary}")
             ok, d = _upload_by(page, S_DETAIL, paths, P)
