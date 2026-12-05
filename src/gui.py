@@ -207,6 +207,25 @@ class Table:
         sel = self.tree.selection()
         return self.tree.item(sel[0])["values"] if sel else None
 
+class ScrollText(ctk.CTkTextbox):
+    """固定高度、内部可滚动的文本框。
+
+    兼容原 _info_card 标签的 .configure(text=...) 调用: 检测到 text 参数时
+    自动 delete+insert, 这样长报告不会撑开页面、把下面的表格挤出可视区。
+    """
+
+    def configure(self, **kwargs):
+        txt = kwargs.pop("text", None)
+        if txt is not None:
+            self.delete("1.0", "end")
+            self.insert("1.0", str(txt))
+            self.see("1.0")
+        # 纯文字更新不触发外观重配置, 避免无谓重绘与光标跳动
+        if kwargs:
+            super().configure(**kwargs)
+        return self
+
+
 # ======================= 侧栏式导航容器 =======================
 class _NavTip:
     """折叠态的轻量文字提示: 只剩图标时告诉用户这是什么功能。"""
@@ -1518,6 +1537,27 @@ class Workbench(ctk.CTk):
         lab.pack(fill="both", expand=True, padx=16, pady=13)
         return lab
 
+    def _scroll_card(self, parent, initial="", height=86):
+        """固定高度、内部可滚动的报告卡片: 长文本不再撑开页面把表格推出视口。
+
+        返回 ScrollText, 兼容 .configure(text=...) 调用方式, 调用方无需改动。
+        """
+        card = ctk.CTkFrame(parent, fg_color=UI_CARD, corner_radius=10,
+                            border_width=1, border_color=UI_BORDER)
+        card.pack(fill="x", padx=14, pady=(6, 8))
+        box = ScrollText(card, height=height, font=F(12), wrap="word",
+                         fg_color=UI_CARD, text_color=UI_TEXT,
+                         scrollbar_button_color="#c9d6ea",
+                         scrollbar_button_hover_color="#9db4d4")
+        box.pack(fill="x", padx=8, pady=8)
+        box.insert("1.0", initial)
+        # 让全局右键复制菜单也覆盖到这个文本框
+        try:
+            text_menu.install(box)
+        except Exception:
+            pass
+        return box
+
     # ===== Tab 1 选品评分 =====
     def _tab_select(self):
         f = self.tabs.tab("选品评分")
@@ -2186,31 +2226,41 @@ class Workbench(ctk.CTk):
     # ===== Tab Temu 全托管 =====
     def _tab_temu(self):
         f = self.tabs.tab("Temu全托管")
-        self._hint(f, "🌍 跨境全托管: 你只报供货价 + 把货发到国内仓, 平台管定价/翻译/物流/售后。"
-                      "本页只做本地测算与记录, 不登录、不建品、不报价、不备货。"
-                      "液体/膏霜/带电/品牌IP会被前置拦截(个人店基本过不了合规)。", "danger")
-        top = self._section(f, "供货价测算", "从已采集 1688 商品筛选适合全托管的轻小件", "blue")
+        # 整页可滚动: 之前是普通 Frame + place 定高, 长报告/表格会把下方内容顶出视口,
+        # 满屏后测算结果完全看不到。改为可滚动内容容器, 任何屏高都能滚到。
+        body = ctk.CTkScrollableFrame(
+            f, fg_color="transparent", corner_radius=0,
+            scrollbar_button_color="#c9d6ea",
+            scrollbar_button_hover_color="#9db4d4")
+        body.pack(fill="both", expand=True, padx=(0, 2), pady=(0, 2))
+
+        self._hint(body, "🌍 跨境全托管: 你只报供货价 + 把货发到国内仓, 平台管定价/翻译/物流/售后。"
+                         "本页只做本地测算与记录, 不登录、不建品、不报价、不备货。"
+                         "液体/膏霜/带电/品牌IP会被前置拦截(个人店基本过不了合规)。", "danger")
+        top = self._section(body, "供货价测算", "从已采集 1688 商品筛选适合全托管的轻小件", "blue")
         self._btn(top, "🔍 筛选并测算", self._run_temu_screen, "blue", 130)
         self._btn(top, "📋 导出建品清单", self._run_temu_build, "green", 140)
         self._btn(top, "📝 导出核价记录表", self._run_temu_record, "orange", 150)
         self._btn(top, "问 AI 助手", self._temu_ask_ai, "ghost", 110)
+
+        # 测算结果前置, 放在素材包之前: 打开页面第一眼就能看到结果表格, 不必再往下翻。
+        self._hint(body, "核价底线净利率 8%: 买手回价扣完成本后低于此线就弃款。"
+                         "截图/后台操作请用桌面浏览器打开 seller.temu.com。", "info")
+        self._section_label(body, "测算结果", "绿=推荐 · 灰=不推荐(附风险原因)", "green")
+        cols = ["分", "商品ID", "标题", "成本", "建议报价", "核价底线", "砍后净利", "净利率%", "状态"]
+        self.t_temu = Table(body, cols,
+                            widths=[56, 112, 320, 66, 84, 84, 80, 68, 170], height=10)
+        self.t_temu.frame.pack(fill="x", padx=14, pady=(2, 4))
+        # 报告固定高度 + 内部滚动, 不再 expand 抢空间
+        self.temu_detail = self._scroll_card(body, "👆 点「筛选并测算」查看供货价拆解; 先到「选品评分」采集 1688 货源。", height=78)
+
         # 图片素材包: 下载 -> 保守抠白底 -> 合规质检 -> 导出清单
-        # 放在测算按钮下方, 避免被测算表格挤出窗口可视区(内容区不可滚动)
-        sec = self._section(f, "📷 商品图片素材包", "下载推荐款主图, 自动抠白底 + 质检, 不合格明确标记", "purple")
+        sec = self._section(body, "📷 商品图片素材包", "下载推荐款主图, 自动抠白底 + 质检, 不合格明确标记", "purple")
         self._btn(sec, "⬇️ 生成素材包", self._run_temu_images, "blue", 130)
         self._btn(sec, "📂 打开素材目录", self._open_temu_images, "ghost", 140)
         self._btn(sec, "⚠️ 查看图片体检表", self._open_temu_audit, "ghost", 150)
-        self._hint(f, "OK=可直接用 · REVIEW=复杂底/带字/贴边, 需重拍或人工去背; 主图必须纯白底≥800px。", "info")
-        self.temu_img_detail = self._info_card(f, "先点「筛选并测算」, 再生成素材包; 只处理推荐款。")
-
-        self._hint(f, "核价底线净利率 8%: 买手回价扣完成本后低于此线就弃款。"
-                      "截图/后台操作请用桌面浏览器打开 seller.temu.com。", "info")
-        self._section_label(f, "测算结果", "绿=推荐 · 灰=不推荐(附风险原因)", "green")
-        cols = ["分", "商品ID", "标题", "成本", "建议报价", "核价底线", "砍后净利", "净利率%", "状态"]
-        self.t_temu = Table(f, cols,
-                            widths=[56, 112, 320, 66, 84, 84, 80, 68, 170], height=10)
-        self.t_temu.frame.pack(fill="both", expand=False, padx=14, pady=(2, 4))
-        self.temu_detail = self._info_card(f, "👆 点「筛选并测算」查看供货价拆解; 先到「选品评分」采集 1688 货源。")
+        self._hint(body, "OK=可直接用 · REVIEW=复杂底/带字/贴边, 需重拍或人工去背; 主图必须纯白底≥800px。", "info")
+        self.temu_img_detail = self._scroll_card(body, "先点「筛选并测算」, 再生成素材包; 只处理推荐款。", height=70)
 
     def _temu_rows(self):
         products = self.products or temu_mod.load_products()
