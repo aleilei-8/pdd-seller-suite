@@ -50,6 +50,11 @@ DEFAULT_IMG_CFG = {
     "max_white_ratio": 0.72,        # 非白像素占比上限: 超过说明主体太大/背景太复杂 -> REVIEW
     "max_images_per_item": 6,       # 每款最多处理几张(主图优先)
     "download_timeout": 20,
+    # 场景图/品牌露出检测(保守): 真白底图灰白残留通常 <0.08, 杂志/场景图 >0.13
+    "max_scene_residue": 0.10,      # 灰白残留占比上限, 超过判 REVIEW(场景背景, 非纯白底)
+    "ocr_text_scan": True,          # 是否对全图做 OCR 文字/品牌风险扫描(命中即 REVIEW)
+    "ocr_grid": 4,                  # 全图扫描网格数(NxN)
+    "ocr_min_chars": 2,             # 单块 OCR 至少几个连续字符才算"有文字"(防单字母误报)
 }
 
 # 状态: OK=可直接用 / REVIEW=需人工(复杂底/带字/主体贴边) / FAIL=下载或解码失败
@@ -191,8 +196,86 @@ def _save_jpg(im, path, max_bytes):
     return 70
 
 
+def scene_residue(im, cfg=None) -> float:
+    """灰白残留占比: 偏白(m>=195)但带纹理/色偏(mx-mn>=6)的像素比例。
+
+    真白底商品图背景是纯白(255,255,255), 灰白残留通常 <0.08;
+    杂志/场景图(如商品摆在杂志上、旁边有 SK-II 瓶)有大量灰白纹理像素, >0.13。
+    这是区分"假白底"最稳的单指标(四边白占比/整图白占比都无法区分)。
+    """
+    import numpy as np
+    cfg = cfg or load_img_config()
+    a = np.asarray(im.convert("RGB")).astype(np.int16)
+    mx = a.max(axis=2)
+    mn = a.min(axis=2)
+    return float(((mn >= 195) & (mx - mn >= 6)).mean())
+
+
+def scan_text_risk(im, cfg=None) -> dict:
+    """全图分区 OCR 扫描文字/品牌风险。返回 {hit, words, reason}。
+
+    复用 ocr_watermark 的单行识别模型, 把全图切 NxN 块逐块识别:
+      · 命中平台词(1688/淘宝...) -> 平台水印风险
+      · 命中 BRAND_HINTS(大牌/IP) -> 品牌侵权风险
+      · 其余识别到的成词文字(>=ocr_min_chars) -> 疑似印刷文字, 人工确认
+    OCR 不可用时静默降级(hit=False), 不阻断流程。
+    保守: 逐块识别只对规整单行字可靠, 艺术字/竖排可能漏检 -> 需配合 scene_residue 与人工复核。
+    """
+    cfg = cfg or load_img_config()
+    out = {"hit": False, "words": [], "reason": ""}
+    if not cfg.get("ocr_text_scan", True):
+        return out
+    try:
+        import ocr_watermark as ow
+        if not ow.available():
+            return out
+    except Exception:
+        return out
+    rgb = im.convert("RGB")
+    w, h = rgb.size
+    n = max(2, int(cfg.get("ocr_grid", 4)))
+    min_chars = max(2, int(cfg.get("ocr_min_chars", 2)))
+    seen = set()
+    for gy in range(n):
+        for gx in range(n):
+            crop = rgb.crop((int(gx * w / n), int(gy * h / n),
+                             int((gx + 1) * w / n), int((gy + 1) * h / n)))
+            try:
+                r = ow.recognize_line(crop)
+            except Exception:
+                continue
+            text = (r.get("text") or "").strip()
+            if len(text) < min_chars:
+                continue  # 单字母碎片(A/E/7)忽略, 避免误报
+            norm = ow.normalize_text(text)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            brand = [b for b in BRAND_HINTS if b in norm]
+            plat = [k for k in ow.KEYWORDS if k in norm]
+            kind = "品牌词" if brand else ("平台水印词" if plat else "疑似印刷文字")
+            out["words"].append({"text": text, "kind": kind,
+                                 "grid": f"{gx+1},{gy+1}",
+                                 "brand": brand, "platform": plat,
+                                 "score": round(float(r.get("score", 0)), 2)})
+    out["hit"] = bool(out["words"])
+    if out["hit"]:
+        brand_words = [x["text"] for x in out["words"] if x["kind"] == "品牌词"]
+        plat_words = [x["text"] for x in out["words"] if x["kind"] == "平台水印词"]
+        other = [x["text"] for x in out["words"] if x["kind"] == "疑似印刷文字"]
+        parts = []
+        if brand_words:
+            parts.append("品牌词:" + ",".join(brand_words))
+        if plat_words:
+            parts.append("平台水印:" + ",".join(plat_words))
+        if other:
+            parts.append("疑似文字:" + ",".join(other))
+        out["reason"] = "OCR检出文字(" + "; ".join(parts) + ")"
+    return out
+
+
 def audit(path: Path, cfg=None) -> dict:
-    """合规质检。返回 dict(verdict, issues, size, bytes, white_ratio)。"""
+    """合规质检。返回 dict(verdict, issues, size, bytes, white_ratio, scene, ocr)。"""
     from PIL import Image
     import numpy as np
     cfg = cfg or load_img_config()
@@ -224,6 +307,18 @@ def audit(path: Path, cfg=None) -> dict:
     d["white_ratio"] = round(float(white), 3)
     if white < 0.85:
         d["issues"].append(f"白底纯度 {white:.0%} < 85%")
+    # 灰白残留: 场景图(杂志/布景/旁边摆产品)会被 whiten 误把浅色背景染白,
+    # 四边/整图白占比都高, 但残留灰白纹理像素多 -> 这才是"假白底"的可靠信号。
+    residue = scene_residue(Image.open(path), cfg)
+    d["scene_residue"] = round(residue, 3)
+    if residue > float(cfg.get("max_scene_residue", 0.10)):
+        d["issues"].append(f"场景背景残留 {residue:.0%} > 10%(疑似杂志/布景, 非纯白底)")
+    # OCR 文字/品牌风险: 命中品牌词/平台水印词/疑似印刷文字 -> 需人工确认
+    trisk = scan_text_risk(Image.open(path), cfg)
+    d["ocr"] = trisk
+    d["ocr_text"] = trisk["reason"]
+    if trisk["hit"]:
+        d["issues"].append(trisk["reason"] + "; 需人工确认是否含他人商标/文字")
     if d["issues"]:
         d["verdict"] = S_REVIEW if d["verdict"] != S_FAIL else S_FAIL
     return d
@@ -262,7 +357,7 @@ def build_package(products: list, rows: list, progress=None, dest: Path = None) 
         if not urls:
             audit_rows.append({"item_id": iid, "title": getattr(p, "title", "") or getattr(p, "name", ""), "file": "",
                                "raw_file": "", "verdict": S_FAIL, "issues": "该商品无图片 URL",
-                               "size": "", "bytes": "", "white_ratio": ""})
+                               "size": "", "bytes": "", "white_ratio": "", "scene_residue": "", "ocr_text": ""})
             stats[S_FAIL] += 1
             continue
         made = 0
@@ -276,7 +371,7 @@ def build_package(products: list, rows: list, progress=None, dest: Path = None) 
             except Exception as e:
                 audit_rows.append({"item_id": iid, "title": getattr(p, "title", "") or getattr(p, "name", ""), "file": "",
                                    "raw_file": "", "verdict": S_FAIL, "issues": f"下载/解码失败: {str(e)[:50]}",
-                                   "size": "", "bytes": "", "white_ratio": ""})
+                                   "size": "", "bytes": "", "white_ratio": "", "scene_residue": "", "ocr_text": ""})
                 stats[S_FAIL] += 1
                 continue
             # 保留原图: REVIEW 图供人工去背/重拍时参考, 不被处理后的正方形图替代
@@ -296,7 +391,7 @@ def build_package(products: list, rows: list, progress=None, dest: Path = None) 
             except Exception as e:
                 audit_rows.append({"item_id": iid, "title": getattr(p, "title", "") or getattr(p, "name", ""), "file": "",
                                    "raw_file": "", "verdict": S_FAIL, "issues": f"保存失败: {str(e)[:50]}",
-                                   "size": "", "bytes": "", "white_ratio": ""})
+                                   "size": "", "bytes": "", "white_ratio": "", "scene_residue": "", "ocr_text": ""})
                 stats[S_FAIL] += 1
                 continue
             a = audit(out, cfg)
@@ -310,7 +405,8 @@ def build_package(products: list, rows: list, progress=None, dest: Path = None) 
                 "raw_file": str(raw_path.relative_to(ROOT)) if raw_path.exists() else "",
                 "verdict": verdict, "issues": issues,
                 "size": f"{a.get('size', [0, 0])[0]}x{a.get('size', [0, 0])[1]}",
-                "bytes": a.get("bytes", ""), "white_ratio": a.get("white_ratio", "")})
+                "bytes": a.get("bytes", ""), "white_ratio": a.get("white_ratio", ""),
+                "scene_residue": a.get("scene_residue", ""), "ocr_text": a.get("ocr_text", "")})
             stats[verdict] += 1
             made += 1
             if made == 1 and verdict == S_OK:
@@ -329,7 +425,7 @@ def build_package(products: list, rows: list, progress=None, dest: Path = None) 
             "audit_rows": audit_rows, "dir": dest}
 
 
-AUDIT_HEADERS = ["item_id", "商品名称", "白底图文件", "原图文件", "结论", "问题/原因", "尺寸", "字节", "白底纯度"]
+AUDIT_HEADERS = ["item_id", "商品名称", "白底图文件", "原图文件", "结论", "问题/原因", "尺寸", "字节", "白底纯度", "场景残留", "OCR文字"]
 MATERIAL_HEADERS = ["item_id", "商品名称", "类目", "建议供货价", "主图路径(白底)", "包内图数", "备注"]
 
 
@@ -341,7 +437,8 @@ def export_audit_csv(rows: list, path=None) -> Path:
         w.writerow(AUDIT_HEADERS)
         for r in rows:
             w.writerow([r["item_id"], r["title"], r["file"], r.get("raw_file", ""), r["verdict"], r["issues"],
-                        r["size"], r["bytes"], r["white_ratio"]])
+                        r["size"], r["bytes"], r["white_ratio"],
+                        r.get("scene_residue", ""), r.get("ocr_text", "")])
     return path
 
 
@@ -370,8 +467,10 @@ def render_report(result: dict) -> str:
         "",
         "说明: REVIEW 的图不要直接传 Temu —— 按体检表原因重拍白底图,",
         "或用图片工具去背景后重新质检。主图第 1 张必须纯白底、>=800px、无文字水印 logo。",
-        "每张图旁附 raw_ 原图供人工处理; 图片上印有大牌 logo(如 SK-II)属侵权风险,",
-        "标题/属性含大牌词的已在体检表标出, 图片里的印刷字样需你人工看图确认。",
+        "体检表新增『场景残留』(偏白但有纹理的像素占比>10%=杂志/布景假白底),",
+        "和『OCR文字』(全图分区识别到的品牌词/平台词/疑似印刷字)。",
+        "每张图旁附 raw_ 原图供人工处理; 印刷在商品/道具上的品牌 logo(如 SK-II 红字)",
+        "本地无法无损抹除, 必须换干净货源图或人工修图, 不要用带商标的图上传。",
     ]
     return "\n".join(lines)
 
@@ -397,6 +496,18 @@ def selftest():
     b[0:200, 0:200] = [30, 30, 30]
     _, d2 = whiten(Image.fromarray(b), cfg)
     assert d2["verdict"] == S_REVIEW, d2
+    # 灰白残留: 纯白底低 / 杂志场景高
+    pure_bg = Image.new("RGB", (300, 300), "white")
+    assert scene_residue(pure_bg, cfg) < 0.02, "纯白底残留应接近0"
+    scene = np.full((300, 300, 3), 228, dtype=np.uint8)
+    scene[:, :, 2] += 12                      # 偏蓝灰的杂志底
+    scene[100:200, 100:200] = [40, 60, 80]
+    assert scene_residue(Image.fromarray(scene), cfg) > 0.5, "场景底残留应很高"
+    # OCR 文字扫描: 不可用环境也应安全返回(不崩、hit=False)
+    trisk = scan_text_risk(pure_bg, cfg)
+    assert isinstance(trisk, dict) and "hit" in trisk, trisk
+    # 体检表新列存在
+    assert "场景残留" in AUDIT_HEADERS and "OCR文字" in AUDIT_HEADERS
     print("temu_images SELFTEST OK")
     return True
 
