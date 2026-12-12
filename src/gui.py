@@ -51,6 +51,7 @@ import monitor as monitor_mod
 import ad_roi
 import finance as finance_mod
 import competitor as competitor_mod
+import digital_employee as de_mod   # 数字员工编排层(全链路流转 + 人工审批闸门)
 # 客服折中方案(只读, 合规护栏): 惰性业务模块, import 轻量, 启动无副作用
 import compliance as compliance_mod
 import active_words as active_words_mod
@@ -282,6 +283,7 @@ class _TabHost:
             ("客服助手", "💬"),
         ]),
         ("智能编排", [
+            ("数字员工", "🤖"),
             ("全店早报", "📰"),
             ("文案体检", "🛡"),
         ]),
@@ -550,6 +552,7 @@ class Workbench(ctk.CTk):
         self._tab_finance()
         self._tab_competitor()
         self._tab_cs()
+        self._tab_digital_employee()
         self._tab_brief()
         self._tab_audit()
         self._tab_select()
@@ -1324,6 +1327,100 @@ class Workbench(ctk.CTk):
             messagebox.showerror("生成失败", str(e))
 
     # ===== Tab 全店早报 (编排层: 跨模块聚合, 纯只读) =====
+    # ===== Tab 数字员工 (全链路编排 + 人工审批闸门) =====
+    def _tab_digital_employee(self):
+        f = self.tabs.tab("数字员工")
+        # 可滚动容器: 日志/待办/说明较长, 避免顶出视口(Temu 页曾踩此坑)
+        body = ctk.CTkScrollableFrame(f, fg_color="transparent")
+        body.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self._hint(body, "🤖 数字员工把「采集→评分→合规→建品→采购计划→物流→开票→对账→日报」串成一条自动流水线,"
+                         "上一步结果自动喂给下一步, 消灭手动搬 CSV。涉及上架提交/采购打款/开票申报的节点只生成待办,"
+                         "由你本人在浏览器确认——数字员工绝不代提交、代付款、代申报。", "info")
+        top = self._section(body, "流水线控制台", "全程本地读写 · 默认 dry-run · 全程留痕", "purple")
+        self._btn(top, "▶ 运行全流程", self._run_digital_employee, "purple", 130)
+        self._btn(top, "🔄 刷新待办", self._refresh_de_tasks, "blue", 110)
+        self._btn(top, "📄 查看留痕", self._open_de_log, "ghost", 110)
+        self._btn(top, "问 AI 助手", lambda: self._ai_quick("数字员工能帮我做哪些重复工作"), "ghost", 110)
+        self.de_summary = ctk.CTkLabel(top, text="尚未运行; 点「运行全流程」开始", font=F(11), text_color=UI_MUTED)
+        self.de_summary.pack(side="left", padx=10)
+
+        # 流水线运行日志
+        self._section_label(body, "运行日志", "每步耗时/产出/跳过原因一目了然", "green")
+        self.de_log_text = ctk.CTkTextbox(body, font=F(11), wrap="word", height=200)
+        self.de_log_text.pack(fill="both", padx=16, pady=(2, 8))
+        self.de_log_text.insert("1.0", "点「运行全流程」后, 这里逐步显示执行过程…")
+
+        # 待办闸门
+        sec = self._section(body, "人工审批闸门", "机器备好料 · 你确认后才算完成(平台操作仍由你本人执行)", "orange")
+        self._btn(sec, "✅ 确认选中待办", self._approve_de_task, "green", 130)
+        de_cols = ["任务ID", "类型", "标题", "数量", "状态", "说明"]
+        self.t_de_tasks = Table(body, de_cols, widths=[90, 70, 150, 60, 70, 420], height=6)
+        self.t_de_tasks.frame.pack(fill="both", padx=16, pady=(2, 14))
+        self._refresh_de_tasks()
+
+    def _run_digital_employee(self):
+        self.de_log_text.delete("1.0", "end")
+        self.de_summary.configure(text="运行中…")
+        def emit(level, text):
+            self._emit("de_log", f"[{str(level).upper():5s}] {text}")
+        def worker():
+            try:
+                ctx = {
+                    "products": getattr(self, "products", []),
+                    "orders": getattr(self, "orders", []),
+                    "config": getattr(self, "config", None),
+                    "cost_map": getattr(self, "cost_map", {}),
+                    "ad_rows": getattr(self, "ad_rows", []),
+                }
+                res = de_mod.run_pipeline(ctx, progress=emit)
+                self._emit("de_done", res["summary"])
+            except Exception as e:
+                self._emit("de_log", f"[ERROR] 运行失败: {e}")
+                self._emit("de_done", f"运行失败: {e}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_de_tasks(self):
+        try:
+            tasks = de_mod.pending_tasks()
+        except Exception:
+            tasks = []
+        if hasattr(self, "t_de_tasks"):
+            self.t_de_tasks.clear()
+            for t in tasks:
+                self.t_de_tasks.add([
+                    t.get("id", ""), t.get("kind", ""), t.get("title", ""),
+                    str(t.get("count", 0)), t.get("status", ""), t.get("detail", "")[:120],
+                ])
+        if hasattr(self, "de_summary"):
+            self.de_summary.configure(text=f"待办闸门 {len(tasks)} 项; 运行后自动生成")
+
+    def _approve_de_task(self):
+        sel = self.t_de_tasks.tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在待办表格选中一行, 再点确认。")
+            return
+        vals = self.t_de_tasks.tree.item(sel[0], "values")
+        task_id = vals[0]
+        if not messagebox.askyesno("确认人工闸门",
+                                   f"确认任务 [{task_id}] 已由你本人在浏览器完成?\n\n"
+                                   "注意: 这只是标记『已处理』, 数字员工不会替你提交/付款/申报。"
+                                   "务必先在对应平台真正完成操作。"):
+            return
+        ok = de_mod.approve_task(task_id, note="GUI确认")
+        self._emit("info", f"待办 {task_id} 已标记为完成" if ok else f"未找到待办 {task_id}")
+        self._refresh_de_tasks()
+
+    def _open_de_log(self):
+        import os as _os
+        p = de_mod.LOG_PATH
+        if not p.exists():
+            messagebox.showinfo("提示", "还没有留痕记录; 先运行一次全流程。")
+            return
+        try:
+            _os.startfile(str(p))
+        except Exception:
+            messagebox.showinfo("留痕文件", str(p))
+
     def _tab_brief(self):
         f = self.tabs.tab("全店早报")
         self._hint(f, "📰 一句话汇总全店经营状况(订单/广告/财务/竞品/库存/客服)并列出今日优先待办。"
@@ -3742,6 +3839,22 @@ class Workbench(ctk.CTk):
             except Exception:
                 pass
             self._set_status("✅ 全店早报已生成")
+        elif kind == "de_log":
+            try:
+                self.de_log_text.insert("end", str(payload) + "\n")
+                self.de_log_text.see("end")
+            except Exception:
+                pass
+        elif kind == "de_done":
+            try:
+                self.de_summary.configure(text=str(payload))
+            except Exception:
+                pass
+            try:
+                self._refresh_de_tasks()
+            except Exception:
+                pass
+            self._set_status("✅ 数字员工流水线已跑完")
         elif kind == "err":
             if isinstance(payload, str) and payload.startswith("推流词"):
                 self._update_title_progress("err:" + payload)
