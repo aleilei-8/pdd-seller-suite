@@ -22,6 +22,7 @@ hidden = [
     "ai_assistant", "monitor", "ad_roi", "finance", "competitor",
     "compliance", "active_words", "cs_scripts", "cs_qa", "cs_aftersales", "cs_sla",
     "daily_brief", "listing_audit", "text_menu", "temu", "temu_images", "pdd_images",
+    "digital_employee",
     "ocr_watermark", "onnxruntime",
     # 图像去水印/抠白底依赖 numpy(之前误排除导致打包态图片功能不可用)
     "numpy", "numpy.core", "numpy._core",
