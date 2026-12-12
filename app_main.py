@@ -31,7 +31,9 @@ def _selftest():
     print("gui.ROOT =", gui.ROOT)
     print("CONFIG_PATH =", gui.CONFIG_PATH)
     import pdd_publish, pdd_session, pdd_store, freight_1688, collector
-    print("modules OK: pdd_publish / pdd_session / pdd_store / freight_1688 / collector")
+    import digital_employee
+    digital_employee.selftest()
+    print("modules OK: pdd_publish / pdd_session / pdd_store / freight_1688 / collector / digital_employee")
     import jieba
     print("jieba OK")
     # 图片处理依赖 numpy: 必须在打包态验证可 import, 否则上架去水印/辅助图会静默失效
