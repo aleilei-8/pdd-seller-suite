@@ -68,6 +68,7 @@ class Order:
     outbound_shipping: float = 0.0        # 拼多多发货运费(卖家承担部分)
     net_profit: float = 0.0               # 该订单净利
     matched_item: str = ""                # 关联到的 1688 item_id
+    tracking_no: str = ""                 # 回填的快递单号(本地匹配结果, 不碰平台)
 
     def to_dict(self):
         return asdict(self)
