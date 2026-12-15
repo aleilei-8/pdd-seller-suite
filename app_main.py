@@ -31,9 +31,26 @@ def _selftest():
     print("gui.ROOT =", gui.ROOT)
     print("CONFIG_PATH =", gui.CONFIG_PATH)
     import pdd_publish, pdd_session, pdd_store, freight_1688, collector
+    import edition
+    edition.selftest()
     import digital_employee
     digital_employee.selftest()
-    print("modules OK: pdd_publish / pdd_session / pdd_store / freight_1688 / collector / digital_employee")
+    if edition.ENHANCED:
+        import company
+        company.selftest()
+        import digital_human
+        digital_human.selftest()
+        import cockpit
+        cockpit.selftest()
+        import backfill
+        backfill.selftest()
+        import licensing
+        licensing.selftest()
+        print("modules OK: pdd_publish / pdd_session / pdd_store / freight_1688 / collector / digital_employee / company / digital_human / cockpit / backfill / licensing")
+    else:
+        print("modules OK (community): pdd_publish / pdd_session / pdd_store / "
+              f"freight_1688 / collector / digital_employee / edition; "
+              f"enhanced skipped, missing={edition.missing()}")
     import jieba
     print("jieba OK")
     # 图片处理依赖 numpy: 必须在打包态验证可 import, 否则上架去水印/辅助图会静默失效
@@ -142,9 +159,47 @@ if __name__ == "__main__":
             sys.exit(_selftest())
         except Exception as e:
             sys.exit(_fatal(e))
+
+    import edition
+    if not edition.ENHANCED:
+        # 开源版: 无授权层, 直接进主界面(增强模块未随包分发)
+        try:
+            from gui import Workbench
+            app = Workbench()
+            _fix_taskbar_window(app)
+            app.after(300, lambda: _fix_taskbar_window(app))
+            app.mainloop()
+        except Exception as e:
+            sys.exit(_fatal(e))
+        sys.exit(0)
+
+    import licensing
+    if "--license-info" in sys.argv:
+        s = licensing.check()
+        print(f"state={s.state} allowed={s.allowed} days_left={s.days_left:.2f} "
+              f"expire={s.expire_at} machine={s.machine_id} key={s.key}")
+        print(s.message)
+        sys.exit(0 if s.allowed else 2)
+    if "--activate" in sys.argv:
+        i = sys.argv.index("--activate")
+        key = sys.argv[i + 1] if len(sys.argv) > i + 1 else ""
+        ok, msg, s = licensing.activate(key)
+        print(msg)
+        sys.exit(0 if ok else 1)
+
     try:
+        # 增强版收费闸门: 主窗口创建前检查 3 天体验期 / 授权码。
+        # 到期不进入主界面, 但 data/ 下的业务数据一律不动, 可打开目录自取。
+        import licensing_ui
+        st = licensing.check()
+        if not licensing_ui.show_gate(st):
+            sys.exit(0)
         from gui import Workbench
         app = Workbench()
+        try:
+            app.set_license_status(st)
+        except Exception:
+            pass
         _fix_taskbar_window(app)
         # customtkinter 会在 after(0) 里再 deiconify 一次, 可能覆盖刚设的扩展样式;
         # 主循环启动后再补一次, 确保任务栏绑定的是 Tk 主窗口。
