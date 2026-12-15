@@ -52,6 +52,16 @@ import ad_roi
 import finance as finance_mod
 import competitor as competitor_mod
 import digital_employee as de_mod   # 数字员工编排层(全链路流转 + 人工审批闸门)
+
+# ---- 版本探测: 增强模块缺失时自动降级为开源版, 不影响核心功能 ----
+import edition as edition_mod
+if edition_mod.ENHANCED:
+    import company as company_mod        # 一人公司组织编排层(高管派活 + 反馈闭环 + 多轮迭代)
+    import digital_human as dh_mod       # 数字人公司(人设 + 工作群对话 + 虚拟办公室场景)
+    import cockpit as cockpit_mod        # 经营驾驶舱(大屏数据聚合 + 一键全链路)
+else:
+    company_mod = dh_mod = cockpit_mod = None
+from PIL import Image as PILImage    # 数字人头像加载
 # 客服折中方案(只读, 合规护栏): 惰性业务模块, import 轻量, 启动无副作用
 import compliance as compliance_mod
 import active_words as active_words_mod
@@ -68,6 +78,10 @@ import temu_images as temu_img_mod
 
 ctk.set_appearance_mode("Light")
 ctk.set_default_color_theme("blue")
+
+# 数字人公司: 智能场景匹配 + 选角模式
+AUTO_SCENE_LABEL = "🤖 智能匹配场景"
+CAST_MODES = ("自动选角", "指定人员")
 
 # 等级配色
 GRADE_COLORS = {"强烈推荐": "#0f9d58", "可上架": "#2563eb",
@@ -275,6 +289,9 @@ class _TabHost:
     UI_STATE = ROOT / "ui_state.json"   # 便携包下 ROOT = exe 目录, 保证可写
 
     GROUPS = [
+        ("总览", [
+            ("经营驾驶舱", "🛰"),
+        ]),
         ("AI 中心", [
             ("AI 助手", "🤖"),
             ("广告投产", "📣"),
@@ -284,6 +301,8 @@ class _TabHost:
         ]),
         ("智能编排", [
             ("数字员工", "🤖"),
+            ("一人公司", "🏢"),
+            ("数字人公司", "👥"),
             ("全店早报", "📰"),
             ("文案体检", "🛡"),
         ]),
@@ -336,6 +355,23 @@ class _TabHost:
         self._brand_line = ctk.CTkFrame(self.sidebar, height=1, fg_color=UI_BORDER)
         self._brand_line.pack(fill="x", padx=16, pady=(0, 4))
 
+        # 侧栏底部: 授权状态入口(仅增强版显示; 开源版无需授权)
+        if edition_mod.ENHANCED:
+            foot = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+            foot.pack(side="bottom", fill="x", padx=8, pady=(0, 10))
+            self._license_text = ctk.StringVar(value="🔑 授权状态")
+            self.license_btn = ctk.CTkButton(
+                foot, textvariable=self._license_text, height=34, anchor="w",
+                font=F(11, True), corner_radius=8, fg_color=UI_SOFT,
+                hover_color="#dbe6f5", text_color=UI_BLUE,
+                command=lambda: (getattr(master, "_open_license_panel", None) or (lambda: None))())
+            self.license_btn.pack(fill="x")
+        else:
+            foot = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+            foot.pack(side="bottom", fill="x", padx=8, pady=(0, 10))
+            ctk.CTkLabel(foot, text="开源版 · MIT", font=F(10),
+                         text_color=UI_MUTED).pack(anchor="w", padx=8)
+
         # 侧栏导航区可滚动: 16 个入口在 720px 高的窗口里会超出屏幕,
         # 旧版用普通 Frame 直接 pack, 下面的『执行操作』整组根本点不到。
         self.nav = ctk.CTkScrollableFrame(
@@ -348,7 +384,7 @@ class _TabHost:
         self.content = ctk.CTkFrame(self.root, fg_color="transparent")
         self.content.pack(side="left", fill="both", expand=True)
 
-        for g_title, items in self.GROUPS:
+        for g_title, items in edition_mod.filter_groups(self.GROUPS):
             lab = ctk.CTkLabel(self.nav, text=g_title, font=F(11, True),
                                text_color=UI_MUTED)
             lab.pack(anchor="w", padx=16, pady=(14, 4))
@@ -356,9 +392,20 @@ class _TabHost:
             for name, icon in items:
                 self._add_page(name, icon)
 
-        # 默认选中第一组第一个
-        self.select(self.GROUPS[0][1][0][0])
+        # 默认选中第一组第一个(开源版用过滤后的分组, 避选已移除的增强页)
+        _groups = edition_mod.filter_groups(self.GROUPS)
+        self.select(_groups[0][1][0][0])
         self._load_state()
+
+    def set_license(self, text: str, state: str = ""):
+        """更新侧栏底部授权状态(体验倒计时 / 已授权)。开源版无此控件, 静默跳过。"""
+        if not hasattr(self, "_license_text"):
+            return
+        self._license_label = text
+        collapsed = getattr(self, "_collapsed", False)
+        self._license_text.set("🔑" if collapsed else text)
+        if state == "expired":
+            self.license_btn.configure(text_color=UI_ORANGE)
 
     def _add_page(self, name, icon):
         pg = ctk.CTkFrame(self.content, fg_color="transparent")
@@ -385,6 +432,9 @@ class _TabHost:
         self._toggle.configure(text="»" if mini else "«")
         self._brand1.configure(text="" if mini else "拼多多")
         self._brand2.configure(text="" if mini else "工作台")
+        self._license_text.set("🔑" if mini else getattr(self, "_license_label", "🔑 授权状态"))
+        self.license_btn.configure(anchor="center" if mini else "w",
+                                   font=F(15) if mini else F(11, True))
         self._brand_line.pack_configure(padx=10 if mini else 16)
         for lab, title in self._group_labels:
             lab.configure(text="" if mini else title)
@@ -547,12 +597,18 @@ class Workbench(ctk.CTk):
         # 用侧栏式容器替换顶部横向 Tabview: 左侧分组图标导航 + 右侧堆叠内容区。
         # _TabHost.tab(name) 与原 CTkTabview.tab(name) 行为一致, 既有 _tab_* 无需改动。
         self.tabs = _TabHost(self)
+        # 增强版专属页: 模块缺失时跳过构建, 与 GROUPS 过滤保持一致
+        if edition_mod.ENHANCED:
+            self._tab_cockpit()
         self._tab_ai()
         self._tab_ad()
         self._tab_finance()
         self._tab_competitor()
         self._tab_cs()
         self._tab_digital_employee()
+        if edition_mod.ENHANCED:
+            self._tab_virtual_company()
+            self._tab_digital_company()
         self._tab_brief()
         self._tab_audit()
         self._tab_select()
@@ -564,6 +620,374 @@ class Workbench(ctk.CTk):
         self._tab_delist()
         self._tab_ship()
         self._tab_invoice()
+
+    # ---------- Tab 经营驾驶舱(大数据大屏 + 一键全链路) ----------
+    def _tab_cockpit(self):
+        f = self.tabs.tab("经营驾驶舱")
+        self.ck_payload = None
+
+        self._hint(f, "🛰 经营驾驶舱 = 全店一屏总览: 大屏实时看 GMV/净利/ROI/达成度 + 趋势与类目分布; "
+                      "「一键全链路」顺序跑 评分→定价→采购回填→快递单号回填→分析→早报 —— "
+                      "采购成本/货源自动写回订单、本地抓取的快递单号按订单号自动回填(纯本地, 不碰平台); "
+                      "今日待办与待拍板闸门就地处理。没数据就明确标注。"
+                      "🔐 下单付款/平台发货/登录/申报必须你本人操作, 工具只备料不代劳。", "purple")
+
+        # 控制条
+        bar = self._section(f, "实时经营驾驶舱", "数据来自订单/广告/财务/公司引擎, 刷新即联动", "blue")
+        self._btn(bar, "🔄 刷新数据", self._ck_refresh, "blue", 104)
+        self._btn(bar, "⚡ 一键全链路", self._ck_run_chain, "purple", 118)
+        self._btn(bar, "📤 导出早报", self._ck_export_brief, "ghost", 100)
+        self.ck_status = ctk.CTkLabel(bar, text="就绪", font=F(11), text_color=UI_MUTED)
+        self.ck_status.pack(side="left", padx=10)
+
+        # === 深色大数据大屏(Canvas 自绘, 无 matplotlib 依赖) ===
+        screen = ctk.CTkFrame(f, fg_color="#0b1220", corner_radius=14)
+        screen.pack(fill="x", padx=14, pady=(10, 4))
+        self.ck_canvas = tk.Canvas(screen, height=372, bg="#0b1220",
+                                   highlightthickness=0, bd=0)
+        self.ck_canvas.pack(fill="x", padx=2, pady=2)
+        self.ck_canvas.bind("<Configure>", lambda e: self._ck_draw_screen())
+
+        # === 详情区: 左(今日待办 + 待拍板闸门) / 右(人工红线 + 交易流水) ===
+        lower = ctk.CTkFrame(f, fg_color="transparent")
+        lower.pack(fill="both", expand=True, padx=14, pady=(6, 10))
+
+        left = ctk.CTkFrame(lower, fg_color=UI_CARD, corner_radius=12,
+                            border_width=1, border_color=UI_BORDER)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        lh = ctk.CTkFrame(left, fg_color="transparent")
+        lh.pack(fill="x", padx=12, pady=(10, 2))
+        ctk.CTkLabel(lh, text="🔥 今日待办 · 待你拍板", font=F(13, True),
+                     text_color=UI_TEXT).pack(side="left")
+        ctk.CTkLabel(lh, text="一处看全, 闸门就地批准/驳回", font=F(10),
+                     text_color=UI_MUTED).pack(side="left", padx=10)
+        self.ck_todos = ctk.CTkScrollableFrame(left, fg_color="transparent")
+        self.ck_todos.pack(fill="both", expand=True, padx=8, pady=(2, 10))
+
+        right = ctk.CTkFrame(lower, fg_color=UI_CARD, corner_radius=12,
+                             border_width=1, border_color=UI_BORDER, width=430)
+        right.pack(side="right", fill="both", padx=(6, 0))
+        right.pack_propagate(False)
+        rh = ctk.CTkFrame(right, fg_color="transparent")
+        rh.pack(fill="x", padx=12, pady=(10, 2))
+        ctk.CTkLabel(rh, text="🔐 人工红线 · 必须你本人", font=F(13, True),
+                     text_color=UI_ORANGE).pack(side="left")
+        self.ck_redline = ctk.CTkFrame(right, fg_color=UI_SOFT_WARN, corner_radius=8)
+        self.ck_redline.pack(fill="x", padx=10, pady=(2, 8))
+        ctk.CTkLabel(right, text="💹 实时交易流水", font=F(12, True),
+                     text_color=UI_BLUE).pack(anchor="w", padx=12, pady=(4, 2))
+        self.ck_live = ctk.CTkScrollableFrame(right, fg_color="transparent")
+        self.ck_live.pack(fill="both", expand=True, padx=8, pady=(0, 10))
+
+        self._ck_refresh()
+
+    def _ck_ctx(self):
+        """从工作台真实状态组装驾驶舱上下文。"""
+        st = {}
+        try:
+            st = company_mod.load_state()
+        except Exception:
+            pass
+        return {
+            "products": getattr(self, "products", []),
+            "orders": getattr(self, "orders", []),
+            "ad_rows": getattr(self, "ad_rows", []),
+            "finance_result": getattr(self, "fin_result", None),
+            "competitor_result": getattr(self, "comp_result", None),
+            "cs_chat_rows": getattr(self, "cs_chat_rows", []),
+            "config": getattr(self, "config", None),
+            "company_state": {
+                "achievement_history": st.get("achievement_history"),
+                "goal": st.get("goal"),
+            },
+        }
+
+    def _ck_refresh(self):
+        try:
+            self.ck_payload = cockpit_mod.build_payload(self._ck_ctx())
+            self._ck_draw_screen()
+            self._ck_render_lower()
+            n = len(self.ck_payload.get("todos") or [])
+            g = len(self.ck_payload.get("gates") or [])
+            self.ck_status.configure(
+                text=f"✅ 已刷新 · {self.ck_payload['generated_at']} · 待办 {n} · 闸门 {g}")
+        except Exception as e:
+            self.ck_status.configure(text=f"刷新出错: {e}")
+
+    # ---------- 大屏 Canvas 自绘 ----------
+    def _ck_draw_screen(self):
+        dp = self.ck_payload or cockpit_mod.build_payload(self._ck_ctx())
+        self._paint_bigscreen(self.ck_canvas, dp, 372)
+
+    def _paint_bigscreen(self, cv, dp, H=372):
+        """深色大数据大屏通用绘制(驾驶舱页与数字人业绩看板共用)。"""
+        cv.delete("all")
+        W = cv.winfo_width() or 1100
+        # 主题色(仅大屏内部使用, 不影响 App 浅色主题)
+        C = {
+            "bg": "#0b1220", "grid": "#15233c", "ring": "#2c4470",
+            "text": "#e8f0ff", "muted": "#8fa5c9",
+            "blue": "#3d8bff", "green": "#22c98a", "orange": "#f5a623",
+            "purple": "#a06bff", "red": "#ff5c6c", "cyan": "#39d6e0",
+        }
+
+        # 标题栏
+        cv.create_rectangle(0, 0, W, 44, fill="#0e1a30", outline="")
+        cv.create_text(18, 22, anchor="w", text="◤ 全店经营作战大屏",
+                       fill=C["text"], font=("Microsoft YaHei UI", 16, "bold"))
+        cv.create_text(W - 18, 22, anchor="e",
+                       text=f"LIVE  {dp['generated_at']}   ● 数据驱动",
+                       fill=C["cyan"], font=("Consolas", 11, "bold"))
+        cv.create_line(0, 44, W, 44, fill=C["blue"], width=2)
+
+        # KPI 大数字(顶部一排 4 个)
+        kpis = dp["kpis"][:4]
+        n = max(len(kpis), 1)
+        cw = W / n
+        for i, kp in enumerate(kpis):
+            cx = cw * i + cw / 2
+            color = C.get(kp["tone"], C["blue"])
+            val = kp["value"] if kp.get("ok") else "—"
+            cv.create_text(cx, 66, anchor="w" if n > 2 else "center",
+                           text=kp["title"], fill=C["muted"],
+                           font=("Microsoft YaHei UI", 10))
+            x0 = cx - cw / 2 + 16
+            cv.create_text(x0, 96, anchor="w", text=val, fill=color,
+                           font=("Consolas", 21, "bold"))
+            cv.create_text(x0, 118, anchor="w", text=kp["sub"], fill=C["muted"],
+                           font=("Microsoft YaHei UI", 9))
+
+        # 环形仪表(4 个)
+        gy = 216
+        gr = 40
+        gauges = dp["gauges"]
+        gn = max(len(gauges), 1)
+        gw = W / gn
+        for i, g in enumerate(gauges):
+            cx = gw * i + gw / 2
+            color = C.get(g["tone"], C["blue"])
+            val = g["value"] if g.get("ok") else 0
+            self._ck_ring(cv, cx, gy, gr, val, color, C)
+            disp = g["display"] if g.get("ok") else "—"
+            cv.create_text(cx, gy - 4, text=disp, fill=color,
+                           font=("Consolas", 14, "bold"))
+            cv.create_text(cx, gy + 16, text=g["label"], fill=C["muted"],
+                           font=("Microsoft YaHei UI", 9))
+
+        # 下半: GMV 趋势折线(左 58%) + 类目分布条形(右 42%)
+        top = 268
+        bottom = H - 12
+        cv.create_line(W * 0.57, top, W * 0.57, bottom, fill=C["grid"], width=1)
+        self._ck_trend(cv, 18, top, W * 0.56 - 18, bottom, dp.get("trend") or [], C,
+                       has=dp.get("has_orders"))
+        self._ck_bars(cv, W * 0.58, top, W - 18, bottom, dp.get("dist") or [], C,
+                      has=dp.get("has_orders"))
+
+    def _ck_ring(self, cv, cx, cy, r, val, color, C):
+        # tkinter 的 extent=-360 会画不出整圆, 用 -359.5 代替; 底环用 -359.5
+        cv.create_arc(cx - r, cy - r, cx + r, cy + r, start=90, extent=-359.5,
+                      style="arc", outline=C["ring"], width=9)
+        if val > 0:
+            ext = -max(1, min(val, 100) / 100 * 360)
+            if ext <= -359:
+                ext = -359.5
+            cv.create_arc(cx - r, cy - r, cx + r, cy + r, start=90,
+                          extent=ext, style="arc", outline=color, width=9)
+
+    def _ck_trend(self, cv, x0, y0, x1, y1, trend, C, has=True):
+        cv.create_text(x0, y0, anchor="nw", text="GMV 趋势（近 12 日）",
+                       fill=C["muted"], font=("Microsoft YaHei UI", 10))
+        if not has or not trend:
+            cv.create_text((x0 + x1) / 2, (y0 + y1) / 2 + 10,
+                           text="待导入订单 CSV", fill=C["muted"],
+                           font=("Microsoft YaHei UI", 11))
+            return
+        vals = [v for _, v in trend]
+        vmax = max(vals) or 1
+        vmin = min(vals)
+        span = max(vmax - vmin, vmax * 0.1, 1)
+        base = y1 - 6
+        usable = base - (y0 + 26)
+        pts = []
+        step = (x1 - x0 - 30) / max(len(vals) - 1, 1)
+        for i, v in enumerate(vals):
+            px = x0 + 24 + i * step
+            py = base - (v - vmin) / span * usable * 0.85
+            pts.append((px, py))
+        # 网格线
+        for k in range(3):
+            yy = y0 + 26 + usable * k / 2
+            cv.create_line(x0 + 20, yy, x1, yy, fill=C["grid"], dash=(2, 4))
+        # 面积 + 折线
+        if len(pts) >= 2:
+            cv.create_polygon(pts + [(pts[-1][0], base), (pts[0][0], base)],
+                              fill="#132b4a", outline="")
+            flat = [c for pt in pts for c in pt]
+            cv.create_line(flat, fill=C["blue"], width=2)
+        for i, (px, py) in enumerate(pts):
+            cv.create_oval(px - 3, py - 3, px + 3, py + 3, fill=C["cyan"], outline="")
+            if i % max(1, len(pts) // 5) == 0:
+                cv.create_text(px, base + 10, text=trend[i][0], fill=C["muted"],
+                               font=("Consolas", 8))
+        cv.create_text(x1, y0, anchor="ne", text=f"峰值 ¥{vmax:,.0f}",
+                       fill=C["green"], font=("Consolas", 9))
+
+    def _ck_bars(self, cv, x0, y0, x1, y1, dist, C, has=True):
+        cv.create_text(x0, y0, anchor="nw", text="类目净利分布",
+                       fill=C["muted"], font=("Microsoft YaHei UI", 10))
+        if not has or not dist:
+            cv.create_text((x0 + x1) / 2, (y0 + y1) / 2 + 10,
+                           text="待导入订单 CSV", fill=C["muted"],
+                           font=("Microsoft YaHei UI", 11))
+            return
+        vmax = max(abs(v) for _, v in dist) or 1
+        row_h = min(26, (y1 - y0 - 24) / max(len(dist), 1))
+        for i, (label, v) in enumerate(dist):
+            yy = y0 + 22 + i * row_h
+            cv.create_text(x0, yy, anchor="w", text=label[:8], fill=C["muted"],
+                           font=("Microsoft YaHei UI", 9))
+            bw = abs(v) / vmax * (x1 - x0 - 100)
+            color = C["green"] if v >= 0 else C["red"]
+            cv.create_rectangle(x0 + 72, yy - 6, x0 + 72 + bw, yy + 6,
+                                fill=color, outline="")
+            cv.create_text(x1, yy, anchor="e", text=f"¥{v:,.0f}", fill=color,
+                           font=("Consolas", 9))
+
+    # ---------- 下方详情渲染 ----------
+    def _ck_render_lower(self):
+        p = self.ck_payload or {}
+        for w in list(self.ck_todos.winfo_children()):
+            w.destroy()
+        for w in list(self.ck_live.winfo_children()):
+            w.destroy()
+        for w in list(self.ck_redline.winfo_children()):
+            w.destroy()
+
+        # 人工红线
+        for title, desc in p.get("redlines") or []:
+            ctk.CTkLabel(self.ck_redline, text=f"{title} — {desc}", font=F(9),
+                         text_color="#8a5a00", wraplength=380,
+                         justify="left", anchor="w").pack(fill="x", padx=8, pady=2)
+
+        # 今日待办
+        todos = p.get("todos") or []
+        if not todos:
+            ctk.CTkLabel(self.ck_todos, text="✅ 暂无待办。导入订单/广告数据后自动生成异常提醒; "
+                                            "跑「一键全链路」也会产出待办。",
+                         font=F(11), text_color=UI_MUTED, wraplength=520,
+                         justify="left").pack(padx=10, pady=16)
+        for prio, txt in todos:
+            color = UI_RED if prio == "高" else (UI_ORANGE if prio == "中" else UI_MUTED)
+            row = ctk.CTkFrame(self.ck_todos, fg_color=UI_BG, corner_radius=6)
+            row.pack(fill="x", padx=4, pady=2)
+            ctk.CTkLabel(row, text=f"[{prio}]", font=F(10, True), text_color=color,
+                         width=34, anchor="w").pack(side="left", padx=(8, 2), pady=5)
+            ctk.CTkLabel(row, text=txt, font=F(10), text_color=UI_TEXT,
+                         wraplength=560, justify="left", anchor="w").pack(side="left", padx=2, pady=5)
+
+        # 闸门就地处理(聚合自 company + digital_employee)
+        gates = p.get("gates") or []
+        if gates:
+            ctk.CTkLabel(self.ck_todos, text="🔒 待你拍板的闸门（批准后数字人回执, 平台提交仍本人）",
+                         font=F(11, True), text_color=UI_ORANGE).pack(anchor="w", padx=6, pady=(8, 2))
+            for t in gates:
+                tid = t.get("id", "")
+                title = t.get("title") or t.get("desc") or tid
+                src = t.get("_src", "")
+                row = ctk.CTkFrame(self.ck_todos, fg_color=UI_SOFT_WARN, corner_radius=6)
+                row.pack(fill="x", padx=4, pady=3)
+                ctk.CTkLabel(row, text=f"🔒 {str(title)[:36]}", font=F(10),
+                             text_color="#8a5a00", anchor="w", wraplength=380).pack(
+                                 fill="x", padx=8, pady=(5, 0))
+                bb = ctk.CTkFrame(row, fg_color="transparent")
+                bb.pack(fill="x", padx=6, pady=(0, 5))
+                self._btn(bb, "✅ 批准", lambda i=tid, s=src: self._ck_gate(i, s, "approve"), "green", 78)
+                self._btn(bb, "❌ 驳回", lambda i=tid, s=src: self._ck_gate(i, s, "reject"), "ghost", 78)
+                ctk.CTkLabel(bb, text=f"[{src}]", font=F(8),
+                             text_color=UI_MUTED).pack(side="left", padx=6)
+
+        # 实时交易流水
+        live = p.get("live") or []
+        if not live:
+            ctk.CTkLabel(self.ck_live, text="暂无交易流水, 导入订单 CSV 后显示。",
+                         font=F(10), text_color=UI_MUTED).pack(padx=8, pady=12)
+        for o in live:
+            row = ctk.CTkFrame(self.ck_live, fg_color=UI_BG, corner_radius=4)
+            row.pack(fill="x", padx=2, pady=1)
+            top = ctk.CTkFrame(row, fg_color="transparent")
+            top.pack(fill="x")
+            ctk.CTkLabel(top, text=o["time"][-16:], font=F(9), text_color=UI_MUTED,
+                         width=112, anchor="w").pack(side="left", padx=6)
+            ctk.CTkLabel(top, text=o["name"][:12], font=F(9), text_color=UI_TEXT,
+                         width=104, anchor="w").pack(side="left", padx=4)
+            ctk.CTkLabel(top, text=f"¥{o['amount']:,}", font=F(9), text_color=UI_BLUE,
+                         width=64, anchor="e").pack(side="left", padx=4)
+            pc = UI_GREEN if o["profit"] >= 0 else UI_RED
+            ctk.CTkLabel(top, text=f"¥{o['profit']:,}", font=F(9, True), text_color=pc,
+                         width=60, anchor="e").pack(side="right", padx=6)
+            # 回填单号子行: 有快递单号才显示, 否则显示订单号(灰)
+            track = o.get("tracking_no") or ""
+            if track:
+                sub = f"🚚 {track}" + (f" · {o.get('order_sn','')[:16]}" if o.get("order_sn") else "")
+                ctk.CTkLabel(row, text=sub, font=F(8), text_color=UI_GREEN,
+                             anchor="w").pack(fill="x", padx=6, pady=(0, 3))
+
+    def _ck_gate(self, task_id, src, action):
+        """驾驶舱就地拍板: 复用数字人拍板链路, 真执行 + 回执 + 刷新。"""
+        word = "批准" if action == "approve" else "驳回"
+        try:
+            cfg = dh_mod.load_cfg()
+            msgs, v, eff = dh_mod.boss_rule(f"{word} {task_id}", pending=[{"id": task_id}],
+                                            cfg=cfg, stats=self._dh_real_stats(), use_llm=False)
+            self.ck_status.configure(text=f"✅ 已{word}闸门 · {eff['detail'][:40]}")
+        except Exception as e:
+            self.ck_status.configure(text=f"拍板出错: {e}")
+        # 同步刷新待拍板与本页
+        try:
+            self._dh_render_gates()
+        except Exception:
+            pass
+        self._ck_refresh()
+
+    # ---------- 一键全链路 ----------
+    def _ck_run_chain(self):
+        self.ck_status.configure(text="⚡ 全链路运行中: 评分→定价→采购回填→快递回填→分析→早报…")
+        ctx = self._ck_ctx()
+
+        def worker():
+            try:
+                res = cockpit_mod.run_chain(ctx)
+                self._emit("ck_chain", res)
+            except Exception as e:
+                self._emit("ck_chain", {"error": str(e)})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_ck_chain(self, res):
+        if not res or res.get("error"):
+            self.ck_status.configure(text=f"全链路失败: {(res or {}).get('error', '?')}")
+            return
+        steps = res.get("steps") or []
+        lines = [f"⚡ 全链路完成 {res.get('ok_count', 0)}/{res.get('total', 0)} · {res.get('ts', '')}"]
+        for s in steps:
+            lines.append(f"  {'✅' if s['ok'] else '⚠'} {s['name']}: {s['detail']}")
+        msg = "\n".join(lines)
+        self.ck_status.configure(text=lines[0])
+        self._set_status(msg)
+        self._ck_refresh()
+
+    def _ck_export_brief(self):
+        """导出全店早报为 Markdown(本地), 不触碰平台。"""
+        try:
+            import daily_brief
+            res = daily_brief.build(self._ck_ctx(), use_llm=False)
+            txt = daily_brief.render_report(res)
+            out = _paths.DATA / "全店早报.md"
+            out.write_text(txt, encoding="utf-8")
+            self.ck_status.configure(text=f"✅ 早报已导出: {out.name}")
+            messagebox.showinfo("早报已导出", f"已保存到:\n{out}")
+        except Exception as e:
+            self.ck_status.configure(text=f"导出失败: {e}")
 
     # ---------- Tab AI 助手 ----------
     def _tab_ai(self):
@@ -1420,6 +1844,1206 @@ class Workbench(ctk.CTk):
             _os.startfile(str(p))
         except Exception:
             messagebox.showinfo("留痕文件", str(p))
+
+    # ===== Tab 一人公司 (组织编排: 高管派活 + 反馈闭环 + 多轮迭代) =====
+    def _tab_virtual_company(self):
+        f = self.tabs.tab("一人公司")
+        body = ctk.CTkScrollableFrame(f, fg_color="transparent")
+        body.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self._hint(body, "🏢 一人公司 = 数字员工的组织化升级: CEO 拆目标 → 高管派活 → 岗位执行 → "
+                         "经营结果(净利/客服/竞品/广告)回流驱动调价跟价 → 多轮迭代。老板只做三件事: 设目标、过闸门、看早报。"
+                         "默认每轮停下等你批准; 上架/采购/开票仍只生成待办, 绝不代提交。", "info")
+
+        # 控制台
+        top = self._section(body, "公司控制台", "设目标 → 运行一轮 → 审批 → 下一轮", "purple")
+        self.vc_goal_entry = ctk.CTkEntry(top, font=F(12), width=220,
+                                          placeholder_text="如: 把净利提到15%")
+        self.vc_goal_entry.pack(side="left", padx=5, pady=7)
+        self._btn(top, "🎯 设定目标", self._set_vc_goal, "blue", 100)
+        self._btn(top, "▶ 运行一轮", self._run_vc, "purple", 100)
+        self._btn(top, "✅ 批准下一轮", self._approve_vc_round, "green", 110)
+        self._btn(top, "🔄 刷新状态", self._refresh_vc, "blue", 100)
+        self._btn(top, "📄 查看留痕", self._open_vc_log, "ghost", 100)
+        self.vc_summary = ctk.CTkLabel(top, text="尚未运行", font=F(11), text_color=UI_MUTED)
+        self.vc_summary.pack(side="left", padx=10)
+
+        # 组织架构
+        self._section_label(body, "组织架构", "5 高管 + 9 岗位 · CEO 派活给高管, 高管调度岗位", "blue")
+        org_txt = ("CEO 首席执行官\n"
+                   "├─ COO 运营总监  → 选品 / 内容 / 上架 / 采购 / 物流\n"
+                   "├─ CFO 首席财务官 → 订单 / 财务对账 / 开票\n"
+                   "├─ CMO 首席营销官 → 广告 / 竞品 / 出价\n"
+                   "├─ CCO 客户合规官 → 客服质检 / 风控\n"
+                   "└─ 数据专员      → 全店早报 / 异动汇总")
+        self.vc_org = ctk.CTkTextbox(body, font=F(11), height=150, wrap="word")
+        self.vc_org.pack(fill="both", padx=16, pady=(2, 8))
+        self.vc_org.insert("1.0", org_txt)
+        self.vc_org.configure(state="disabled")
+
+        # 运行日志
+        self._section_label(body, "运行日志", "岗位执行 / 反馈信号 / 高管决策逐步显示", "green")
+        self.vc_log = ctk.CTkTextbox(body, font=F(11), wrap="word", height=200)
+        self.vc_log.pack(fill="both", padx=16, pady=(2, 8))
+        self.vc_log.insert("1.0", "点「运行一轮」后, 这里逐步显示执行过程…")
+
+        # 反馈与决策
+        self._section_label(body, "高管决策", "经营结果回流 → 规则/LLM 产出决策 → 落到本地策略(不碰平台)", "orange")
+        vc_dec_cols = ["轮次", "来源", "角色", "决策动作", "信号", "理由"]
+        self.t_vc_dec = Table(body, vc_dec_cols, widths=[50, 60, 60, 140, 110, 420], height=6)
+        self.t_vc_dec.frame.pack(fill="both", padx=16, pady=(2, 8))
+
+        # 待办闸门
+        sec = self._section(body, "人工审批闸门", "机器备好料 · 你确认后才算完成(平台操作仍由你本人执行)", "orange")
+        self._btn(sec, "✅ 确认选中待办", self._approve_vc_task, "green", 130)
+        vc_task_cols = ["任务ID", "类型", "标题", "数量", "状态", "说明"]
+        self.t_vc_tasks = Table(body, vc_task_cols, widths=[90, 70, 150, 60, 70, 420], height=5)
+        self.t_vc_tasks.frame.pack(fill="both", padx=16, pady=(2, 14))
+
+        self._refresh_vc()
+
+    def _set_vc_goal(self):
+        txt = (self.vc_goal_entry.get() or "").strip()
+        if not txt:
+            messagebox.showinfo("提示", "请先输入目标, 例如: 把净利提到15%")
+            return
+        try:
+            g = company_mod.set_goal(txt)
+            self._emit("info", f"目标已设定: {g.title} (类型={g.kind})")
+            self._refresh_vc()
+        except Exception as e:
+            messagebox.showerror("错误", f"设定目标失败: {e}")
+
+    def _approve_vc_round(self):
+        try:
+            company_mod.approve_round()
+            self._emit("info", "已批准进入下一轮, 点「运行一轮」继续")
+            self._refresh_vc()
+        except Exception as e:
+            messagebox.showerror("错误", f"批准失败: {e}")
+
+    def _run_vc(self):
+        if not company_mod.current_goal():
+            messagebox.showinfo("提示", "请先在上方设定目标。")
+            return
+        self.vc_log.delete("1.0", "end")
+        self.vc_summary.configure(text="运行中…")
+        def emit(level, text):
+            self._emit("vc_log", f"[{str(level).upper():5s}] {text}")
+        def worker():
+            try:
+                ctx = {
+                    "products": getattr(self, "products", []),
+                    "orders": getattr(self, "orders", []),
+                    "config": getattr(self, "config", None),
+                    "cost_map": getattr(self, "cost_map", {}),
+                    "ad_rows": getattr(self, "ad_rows", []),
+                    "finance_result": getattr(self, "fin_result", None),
+                    "competitor_result": getattr(self, "comp_result", None),
+                    "cs_chat_rows": getattr(self, "cs_chat_rows", []),
+                }
+                res = company_mod.run_cycle(ctx, progress=emit)
+                self._emit("vc_done", res)
+            except Exception as e:
+                self._emit("vc_log", f"[ERROR] 运行失败: {e}")
+                self._emit("vc_done", None)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_vc(self):
+        try:
+            st = company_mod.load_state()
+        except Exception:
+            st = {}
+        try:
+            g = company_mod.current_goal()
+            goal_txt = g.title if g else "未设定"
+            rnd = st.get("round", 0)
+            wait = " · 等待批准进下一轮" if st.get("awaiting_approval") else ""
+            if hasattr(self, "vc_summary"):
+                self.vc_summary.configure(text=f"目标: {goal_txt} | 第 {rnd} 轮{wait}")
+        except Exception:
+            pass
+        try:
+            tasks = company_mod.pending_tasks()
+        except Exception:
+            tasks = []
+        if hasattr(self, "t_vc_tasks"):
+            self.t_vc_tasks.clear()
+            for t in tasks:
+                self.t_vc_tasks.add([
+                    t.get("id", ""), t.get("kind", ""), t.get("title", ""),
+                    str(t.get("count", 0)), t.get("status", ""), (t.get("detail", ""))[:120],
+                ])
+        self._vc_render_decisions((st.get("decisions") or [])[-8:])
+
+    def _vc_render_decisions(self, decisions):
+        if not hasattr(self, "t_vc_dec"):
+            return
+        self.t_vc_dec.clear()
+        for d in decisions or []:
+            self.t_vc_dec.add([
+                str(d.get("round", "")), d.get("source", ""), d.get("by", ""),
+                d.get("action", ""), d.get("signal", ""), (d.get("reason", "") or "")[:120],
+            ])
+
+    def _approve_vc_task(self):
+        sel = self.t_vc_tasks.tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在待办表格选中一行, 再点确认。")
+            return
+        task_id = self.t_vc_tasks.tree.item(sel[0], "values")[0]
+        if not messagebox.askyesno("确认人工闸门",
+                                   f"确认任务 [{task_id}] 已由你本人在平台完成?\n\n"
+                                   "注意: 这只是标记『已处理』, 一人公司不会替你提交/付款/申报。"):
+            return
+        ok = company_mod.approve_task(task_id, note="GUI确认")
+        self._emit("info", f"待办 {task_id} 已标记为完成" if ok else f"未找到待办 {task_id}")
+        self._refresh_vc()
+
+    def _open_vc_log(self):
+        import os as _os
+        p = company_mod.LOG_PATH
+        if not p.exists():
+            messagebox.showinfo("提示", "还没有留痕记录; 先运行一次。")
+            return
+        try:
+            _os.startfile(str(p))
+        except Exception:
+            messagebox.showinfo("留痕文件", str(p))
+
+    # ---------- Tab 数字人公司 (虚拟办公室 + 工作群对话) ----------
+    def _dh_avatar(self, hid, size=40):
+        """加载数字人头像 CTkImage; 找不到时用占位色块, 绝不因缺图崩溃。"""
+        h = dh_mod.BY_ID.get(hid)
+        path = dh_mod.AVATAR_DIR / (h.avatar if h else "ceo.png")
+        try:
+            if path.exists():
+                img = PILImage.open(path).convert("RGB")
+                return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+        except Exception:
+            pass
+        return None
+
+    def _tab_digital_company(self):
+        f = self.tabs.tab("数字人公司")
+        self.dh_chat_log = dh_mod.ChatLog()
+        self.dh_cards = {}       # hid -> (frame, img_label, name_label, role_label, state_label, color)
+        self.dh_round = 1
+        self.dh_manual_cast = set()   # 「指定人员」模式下勾选的角色
+        self.dh_cast_plan = None      # 本轮选角方案
+        self.dh_last_stats = {}       # 最近一次真实数据快照(人设卡/选角复用)
+        # 群聊逐条播放状态(让开会像真实聊天一样一条条蹦出, 而非整屏刷出)
+        self._dh_play_queue = []      # 待播放的本轮消息
+        self._dh_play_after = None    # after 句柄, 用于打断/跳过
+        self._dh_play_total = 0
+        self._dh_play_shown = 0
+
+        body = ctk.CTkFrame(f, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=6, pady=4)
+
+        # 顶部: 标题 + 说明
+        self._hint(body, "👥 数字人公司 = 把真人换成数字人的真实公司: 左侧虚拟办公室(点头像看人设), "
+                         "右侧工作群——他们第一人称开会、@汇报、请示、争论。你以老板身份发话可真拍板:"
+                         "在「🔒 待拍板」页批准/驳回闸门, 或说『预算折中』『中止投放』, 数字人据此执行并回执。"
+                         "周报会读真实达成度历史、绩效面谈读岗位真实完成率。点头像看履历/短板/关系/当下状态; "
+                         "选角可『自动按场景+真实数据挑人』或『指定人员』。平台提交/付款/申报仍由你本人完成。", "purple")
+
+        # 控制台: 第一行 目标+场景
+        top = self._section(body, "公司控制台", "选场景 → 开会议 → 老板发话; 或跑完整一天", "purple")
+        self.dh_goal = ctk.CTkEntry(top, font=F(12), width=180,
+                                    placeholder_text="目标/主题(如: 把净利提到15%)")
+        self.dh_goal.pack(side="left", padx=(5, 4), pady=7)
+        self.dh_scene_var = ctk.StringVar(value=AUTO_SCENE_LABEL)
+        scene_labels = [lab for lab, _ in dh_mod.SCENES.values()]
+        self.dh_scene_box = ctk.CTkComboBox(top, variable=self.dh_scene_var,
+                                             values=[AUTO_SCENE_LABEL] + scene_labels,
+                                             font=F(11), width=160)
+        self.dh_scene_box.pack(side="left", padx=4, pady=7)
+        self._btn(top, "▶ 开会议", self._dh_run_scene, "blue", 88)
+        self._btn(top, "▶ 跑一天", self._dh_run_day, "purple", 88)
+        self._btn(top, "🧹 清空群", self._dh_clear, "ghost", 78)
+        self.dh_status = ctk.CTkLabel(top, text="就绪", font=F(11), text_color=UI_MUTED)
+        self.dh_status.pack(side="left", padx=8)
+
+        # 第二行: 场景快捷按钮(一键开常见会议)
+        quick = ctk.CTkFrame(body, fg_color="transparent")
+        quick.pack(fill="x", padx=18, pady=(2, 2))
+        for lab in scene_labels:
+            key = next(k for k, (l, _) in dh_mod.SCENES.items() if l == lab)
+            self._btn(quick, lab, lambda k=key: self._dh_run_scene(preset=k), "ghost", 104)
+        self._btn(quick, AUTO_SCENE_LABEL, lambda: self._dh_run_scene(preset=AUTO_SCENE_LABEL),
+                  "blue", 124)
+
+        # 第三行: 选角方式(按业务场景自动挑人 / 老板指定) + 本轮名单依据
+        cast_row = ctk.CTkFrame(body, fg_color="transparent")
+        cast_row.pack(fill="x", padx=18, pady=(2, 4))
+        ctk.CTkLabel(cast_row, text="🎭 参会人员", font=F(11, True),
+                     text_color=UI_TEXT).pack(side="left", padx=(0, 6))
+        self.dh_cast_var = ctk.StringVar(value=CAST_MODES[0])
+        ctk.CTkComboBox(cast_row, variable=self.dh_cast_var, values=list(CAST_MODES),
+                        font=F(11), width=110, command=lambda _: self._dh_refresh_cast_tags(),
+                        ).pack(side="left", padx=4)
+        self._btn(cast_row, "👥 选人", self._dh_open_cast_dialog, "ghost", 76)
+        self.dh_cast_hint = ctk.CTkLabel(
+            cast_row, text="自动选角：按场景核心岗 + 真实数据触发补位",
+            font=F(10), text_color=UI_MUTED, anchor="w")
+        self.dh_cast_hint.pack(side="left", fill="x", expand=True, padx=8)
+
+        # 主体左右分栏
+        main = ctk.CTkFrame(body, fg_color="transparent")
+        main.pack(fill="both", expand=True, padx=8, pady=6)
+
+        # ===== 左: 虚拟办公室场景 (可滚动, 保证 14 人全部可见) =====
+        left = ctk.CTkScrollableFrame(main, fg_color=UI_CARD, corner_radius=12,
+                                      border_width=1, border_color=UI_BORDER, width=390)
+        left.pack(side="left", fill="both", padx=(0, 6))
+        ctk.CTkLabel(left, text="🏢 虚拟办公室", font=F(13, True),
+                     text_color=UI_TEXT).pack(anchor="w", padx=12, pady=(6, 2))
+        ctk.CTkLabel(left, text="点头像看人设 · 发言时高亮", font=F(10),
+                     text_color=UI_MUTED).pack(anchor="w", padx=12, pady=(0, 6))
+
+        # 人设详情卡置顶: 履历/专长/短板/雷区/关系/当下状态, 不用滚动就能看到
+        self.dh_profile = ctk.CTkTextbox(left, font=F(10), height=168, wrap="word")
+        self.dh_profile.pack(fill="x", padx=10, pady=(0, 8))
+        self.dh_profile.insert("1.0", "点任一头像 → 查看履历/专长/短板/习惯/雷区/关系/当下状态。")
+        self.dh_profile.configure(state="disabled")
+
+        # 高管区(会议室): 5 人
+        exec_wrap = ctk.CTkFrame(left, fg_color=UI_MUTED, corner_radius=8)
+        exec_wrap.pack(fill="x", padx=10, pady=(2, 6))
+        ctk.CTkLabel(exec_wrap, text="🏛 会议室 · 高管层 (5)", font=F(11, True),
+                     text_color=UI_BLUE).pack(anchor="w", padx=8, pady=(5, 2))
+        exec_grid = ctk.CTkFrame(exec_wrap, fg_color="transparent")
+        exec_grid.pack(fill="x", padx=6, pady=4)
+        for i, h in enumerate([x for x in dh_mod.ROSTER if x.tier == "exec"]):
+            self._dh_person_card(exec_grid, h, i, cols=3)
+
+        # 岗位区(工位): 9 人
+        staff_wrap = ctk.CTkFrame(left, fg_color=UI_MUTED, corner_radius=8)
+        staff_wrap.pack(fill="x", padx=10, pady=(2, 8))
+        ctk.CTkLabel(staff_wrap, text="🪑 开放工位 · 岗位员工 (9)", font=F(11, True),
+                     text_color=UI_GREEN).pack(anchor="w", padx=8, pady=(5, 2))
+        staff_grid = ctk.CTkFrame(staff_wrap, fg_color="transparent")
+        staff_grid.pack(fill="x", padx=6, pady=4)
+        for i, h in enumerate([x for x in dh_mod.ROSTER if x.tier == "staff"]):
+            self._dh_person_card(staff_grid, h, i, cols=3)
+
+        # ===== 右: 工作群对话 =====
+        right = ctk.CTkFrame(main, fg_color=UI_CARD, corner_radius=12,
+                             border_width=1, border_color=UI_BORDER)
+        right.pack(side="right", fill="both", expand=True, padx=(6, 0))
+        hdr = ctk.CTkFrame(right, fg_color="transparent")
+        hdr.pack(fill="x", padx=12, pady=(10, 4))
+        ctk.CTkLabel(hdr, text="💬 工作群", font=F(13, True),
+                     text_color=UI_TEXT).pack(side="left")
+        self.dh_msg_count = ctk.CTkLabel(hdr, text="0 条消息", font=F(10), text_color=UI_MUTED)
+        self.dh_msg_count.pack(side="right")
+
+        # 视图切换: 工作群 / 业绩看板 / 实时交易 / 公司动态
+        self.dh_views = {}
+        seg = ctk.CTkSegmentedButton(
+            right, font=F(11),
+            values=["💬 工作群", "📊 业绩看板", "💹 实时交易", "📢 公司动态", "🔒 待拍板"],
+            command=self._dh_switch_view)
+        seg.pack(fill="x", padx=10, pady=(2, 6))
+        seg.set("💬 工作群")
+        views = ctk.CTkFrame(right, fg_color="transparent")
+        views.pack(fill="both", expand=True, padx=0, pady=0)
+
+        # --- 视图1: 工作群(聊天气泡流) ---
+        v_chat = ctk.CTkFrame(views, fg_color="transparent")
+        self.dh_chat_area = ctk.CTkScrollableFrame(v_chat, fg_color=UI_BG, corner_radius=10)
+        self.dh_chat_area.pack(fill="both", expand=True, padx=10, pady=(2, 4))
+        # 气泡配色: kind -> (文字色, 气泡底色, 头像描边色)
+        self.dh_bubble_style = {
+            "boss":     (UI_PURPLE, "#ede4ff", UI_PURPLE),
+            "exec":     (UI_BLUE,   UI_SOFT,   UI_BLUE),
+            "staff":    (UI_TEXT,   UI_CARD,   UI_GREEN),
+            "gate":     (UI_ORANGE, UI_SOFT_WARN, UI_ORANGE),
+            "decision": (UI_GREEN,  UI_SOFT_GRN, UI_GREEN),
+            "system":   (UI_MUTED,  UI_BG,     UI_BORDER),
+        }
+        say = ctk.CTkFrame(v_chat, fg_color="transparent")
+        say.pack(fill="x", padx=10, pady=(2, 8))
+        self.dh_say = ctk.CTkEntry(say, font=F(12),
+                                   placeholder_text="以老板身份说句话, 如: 成本太高了, 谁负责?")
+        self.dh_say.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.dh_say.bind("<Return>", lambda e: self._dh_send())
+        self._btn(say, "📤 发话", self._dh_send, "green", 80)
+        self.dh_views["chat"] = v_chat
+
+        # --- 视图2: 业绩看板(真实订单/财务/广告数据) ---
+        self.dh_board = ctk.CTkScrollableFrame(views, fg_color=UI_BG, corner_radius=10)
+        self.dh_views["board"] = self.dh_board
+
+        # --- 视图3: 实时交易(订单流水) ---
+        v_trade = ctk.CTkFrame(views, fg_color="transparent")
+        ctk.CTkLabel(v_trade, text="💹 实时交易流水（来自已导入的订单 CSV，最新在前）",
+                     font=F(11, True), text_color=UI_MUTED).pack(anchor="w", padx=12, pady=(8, 2))
+        self.dh_trade_area = ctk.CTkScrollableFrame(v_trade, fg_color=UI_BG, corner_radius=10)
+        self.dh_trade_area.pack(fill="both", expand=True, padx=10, pady=(2, 8))
+        self.dh_views["trade"] = v_trade
+
+        # --- 视图4: 公司动态(事件流) ---
+        self.dh_feed = ctk.CTkScrollableFrame(views, fg_color=UI_BG, corner_radius=10)
+        self.dh_views["feed"] = self.dh_feed
+
+        # --- 视图5: 待拍板(闸门 + 争论结论, 老板真决策) ---
+        v_gate = ctk.CTkFrame(views, fg_color="transparent")
+        ctk.CTkLabel(v_gate, text="🔒 待你拍板 · 批准/驳回只确认「我已备料」, 平台提交仍由你本人完成",
+                     font=F(11, True), text_color=UI_MUTED).pack(anchor="w", padx=12, pady=(8, 2))
+        self.dh_gate_area = ctk.CTkScrollableFrame(v_gate, fg_color=UI_BG, corner_radius=10)
+        self.dh_gate_area.pack(fill="both", expand=True, padx=10, pady=(2, 8))
+        self.dh_views["gate"] = v_gate
+
+        # 叠放视图(place 重叠), 由 segmented 控制前后
+        for v in self.dh_views.values():
+            v.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self._dh_switch_view("💬 工作群")
+        self._dh_render_recent()
+
+    def _dh_person_card(self, parent, h, idx, cols=3):
+        """虚拟办公室里的一个数字人卡片: 头像 + 姓名 + 职务 + 当下状态, 点击看立体人设。"""
+        card = ctk.CTkFrame(parent, fg_color=UI_CARD, corner_radius=8,
+                            border_width=1, border_color=UI_BORDER, width=100, height=112)
+        card.grid(row=idx // cols, column=idx % cols, padx=4, pady=4, sticky="nsew")
+        card.grid_propagate(False)
+        img = self._dh_avatar(h.id, 40)
+        if img:
+            il = ctk.CTkLabel(card, image=img, text="")
+        else:
+            il = ctk.CTkLabel(card, text=h.name[:1], font=F(20, True),
+                              text_color=h.color, width=40, height=40)
+        il.pack(pady=(5, 1))
+        nl = ctk.CTkLabel(card, text=h.name, font=F(11, True), text_color=UI_TEXT)
+        nl.pack()
+        rl = ctk.CTkLabel(card, text=h.title.split()[-1], font=F(9), text_color=UI_MUTED)
+        rl.pack()
+        sl = ctk.CTkLabel(card, text="○ 在岗", font=F(8), text_color=UI_MUTED)
+        sl.pack(pady=(0, 3))
+        for w in (card, il, nl, rl, sl):
+            w.bind("<Button-1>", lambda e, hid=h.id: self._dh_show_profile(hid))
+        self.dh_cards[h.id] = (card, il, nl, rl, sl, h.color)
+
+    def _dh_show_profile(self, hid):
+        """从「一张标签」升级为「一个活人」: 履历/短板/关系/实时状态。"""
+        if hid not in dh_mod.BY_ID:
+            return
+        self.dh_profile.configure(state="normal")
+        self.dh_profile.delete("1.0", "end")
+        self.dh_profile.insert("1.0", dh_mod.persona_card_text(
+            hid, self.dh_last_stats or None))
+        self.dh_profile.configure(state="disabled")
+
+    def _dh_highlight(self, hid):
+        """发言人在办公室高亮(描边变色), 其余复位。"""
+        for k, (card, il, nl, rl, sl, color) in self.dh_cards.items():
+            if k == hid:
+                card.configure(border_color=color, border_width=2)
+            else:
+                card.configure(border_color=UI_BORDER, border_width=1)
+
+    def _dh_refresh_cast_tags(self):
+        """卡片上标出本轮参会人, 让"自动选角"看得见。"""
+        plan = self.dh_cast_plan or {}
+        ids = set(plan.get("ids") or [])
+        for hid, (card, il, nl, rl, sl, color) in self.dh_cards.items():
+            sl.configure(text="● 参会" if hid in ids else "○ 在岗",
+                         text_color=UI_GREEN if hid in ids else UI_MUTED)
+
+    def _dh_scene_key(self, label, stats=None):
+        """下拉标签 -> 场景 key; 智能匹配则按真实数据推荐。"""
+        s = stats or {}
+        if label == AUTO_SCENE_LABEL:
+            return dh_mod.suggest_scene(s, s.get("goal", ""))
+        return next((k for k, (l, _) in dh_mod.SCENES.items() if l == label), "standup")
+
+    @staticmethod
+    def _dh_pick_who(stats):
+        """绩效面谈对象: 从目标框猜人名/岗位, 否则默认郭勇。"""
+        goal_text = (stats or {}).get("goal", "")
+        for h in dh_mod.ROSTER:
+            if h.name in goal_text or h.title.split()[-1] in goal_text:
+                return h.id
+        return "lister"
+
+    def _dh_open_cast_dialog(self):
+        """选人面板: 14 人可勾选, 旁边附场景推荐理由, 让用户既能自动也能手动。"""
+        if getattr(self, "_dh_cast_win", None) is not None and self._dh_cast_win.winfo_exists():
+            self._dh_cast_win.lift()
+            return
+        stats = self.dh_last_stats or {}
+        key = self._dh_scene_key(self.dh_scene_var.get(), stats)
+        rec = dh_mod.auto_cast(key, stats, stats.get("goal", ""),
+                               who=self._dh_pick_who(stats))
+        saved = set(self.dh_manual_cast or rec["ids"])
+
+        win = ctk.CTkToplevel(self)
+        win.title("🎭 选择参会数字人")
+        win.geometry("760x620")
+        win.transient(self)
+        self._dh_cast_win = win
+
+        head = ctk.CTkFrame(win, fg_color="transparent")
+        head.pack(fill="x", padx=14, pady=(12, 4))
+        ctk.CTkLabel(head, text=f"当前场景：{dh_mod.SCENES.get(key, dh_mod.SCENES['standup'])[0]}",
+                     font=F(13, True), text_color=UI_TEXT).pack(side="left")
+        ctk.CTkLabel(head, text="按真实数据推荐；勾选后按「保存」，开会时只让在场的人发言",
+                     font=F(10), text_color=UI_MUTED).pack(side="left", padx=12)
+
+        area = ctk.CTkScrollableFrame(win, fg_color=UI_CARD, corner_radius=10)
+        area.pack(fill="both", expand=True, padx=14, pady=6)
+        self.dh_cast_vars = {}
+        for tier, title in (("exec", "🏛 高管层"), ("staff", "🪑 岗位员工")):
+            ctk.CTkLabel(area, text=title, font=F(12, True),
+                         text_color=UI_BLUE if tier == "exec" else UI_GREEN).pack(
+                             anchor="w", padx=10, pady=(8, 4))
+            for h in [x for x in dh_mod.ROSTER if x.tier == tier]:
+                d = dh_mod.persona_detail(h.id)
+                reason = rec["reasons"].get(h.id, "—") if h.id in rec["ids"] else "本轮未入选"
+                strength = str(d.get("strength", "")).split("、")[0][:10]
+                var = ctk.BooleanVar(value=h.id in saved)
+                self.dh_cast_vars[h.id] = var
+                ctk.CTkCheckBox(
+                    area, variable=var,
+                    text=f"{h.name}（{h.title.split()[-1]}）· {strength}｜{reason}",
+                    font=F(11)).pack(anchor="w", fill="x", padx=14, pady=2)
+
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=14, pady=10)
+        def recommend():
+            for hid, var in self.dh_cast_vars.items():
+                var.set(hid in rec["ids"])
+        def save():
+            chosen = {hid for hid, var in self.dh_cast_vars.items() if var.get()}
+            if not chosen:
+                chosen = set(rec["ids"])
+            self.dh_manual_cast = chosen
+            self.dh_cast_var.set(CAST_MODES[1])
+            plan = dh_mod.make_cast(chosen, "老板指定", key)
+            self.dh_cast_plan = plan
+            self.dh_cast_hint.configure(text="指定参会：" + dh_mod.cast_summary(plan))
+            self._dh_refresh_cast_tags()
+            win.destroy()
+        self._btn(bar, "↻ 按场景推荐", recommend, "ghost", 108)
+        self._btn(bar, "✅ 保存并用这些人开会", save, "green", 172)
+        self._btn(bar, "取消", win.destroy, "ghost", 70)
+
+    @staticmethod
+    def _dh_kind_of(msg):
+        """根据 Message 判定气泡样式 kind。"""
+        if msg.speaker == "boss":
+            return "boss"
+        if msg.speaker == "system":
+            return "system"
+        if msg.kind in ("gate", "decision"):
+            return msg.kind
+        if msg.speaker in dh_mod.BY_ID and dh_mod.BY_ID[msg.speaker].tier == "exec":
+            return "exec"
+        return "staff"
+
+    def _dh_bubble(self, msg):
+        """渲染一条聊天气泡: 头像 + 姓名 + 气泡。老板靠右, 其他人靠左。"""
+        kind = self._dh_kind_of(msg)
+        fg_color, bubble_bg, border = self.dh_bubble_style[kind]
+        is_boss = kind == "boss"
+
+        # 显示名
+        if is_boss:
+            who = "你（老板）"
+        elif msg.speaker == "system":
+            who = "系统播报"
+        elif msg.speaker in dh_mod.BY_ID:
+            h = dh_mod.BY_ID[msg.speaker]
+            who = f"{h.name} · {h.title.split()[-1]}"
+        else:
+            who = str(msg.speaker)
+        # @提及
+        at = " ".join(f"@{dh_mod.BY_ID[m].name}" for m in (msg.mentions or []) if m in dh_mod.BY_ID)
+        text = msg.text + (f"\n{at}" if at else "")
+        # 角色小标记
+        mark = {"gate": "🔒 待拍板", "decision": "📌 决策", "system": ""}.get(kind, "")
+
+        row = ctk.CTkFrame(self.dh_chat_area, fg_color="transparent")
+        row.pack(fill="x", padx=6, pady=(3, 5))
+
+        # 头像(小圆), 老板用👑占位, 系统用⚙️
+        if is_boss:
+            av = ctk.CTkLabel(row, text="👑", font=F(18), width=34, height=34,
+                              fg_color=UI_PURPLE, corner_radius=17)
+        elif msg.speaker == "system":
+            av = ctk.CTkLabel(row, text="⚙️", font=F(16), width=34, height=34,
+                              fg_color=UI_BORDER, corner_radius=17)
+        else:
+            img = self._dh_avatar(msg.speaker, 34)
+            if img:
+                av = ctk.CTkLabel(row, image=img, text="", width=34, height=34,
+                                  corner_radius=17, fg_color="transparent")
+            else:
+                av = ctk.CTkLabel(row, text=who[:1], font=F(16, True), width=34, height=34,
+                                  fg_color=border, corner_radius=17, text_color="white")
+
+        # 内容: 姓名行 + 气泡
+        content = ctk.CTkFrame(row, fg_color="transparent")
+        header = ctk.CTkLabel(content, text=f"{mark} {who}  ·  {msg.ts}",
+                              font=F(10, True), text_color=fg_color)
+        header.pack(anchor="e" if is_boss else "w", padx=6)
+        bubble = ctk.CTkLabel(content, text=text, font=F(12), fg_color=bubble_bg,
+                              text_color=UI_TEXT, corner_radius=12, wraplength=560,
+                              justify="left", padx=12, pady=8)
+        bubble.pack(fill="x" if is_boss else "none", anchor="e" if is_boss else "w",
+                    padx=4, pady=(1, 0))
+        bubble.bind("<Button-1>", lambda e, t=text: self._dh_copy(t))
+
+        # 老板靠右: 内容在左、头像在右; 其余头像在左
+        if is_boss:
+            content.pack(side="right", padx=(4, 2))
+            av.pack(side="right", padx=(2, 4))
+        else:
+            av.pack(side="left", padx=(2, 4), anchor="n")
+            content.pack(side="left", padx=(2, 4), anchor="n")
+
+    def _dh_copy(self, text):
+        """点气泡复制文本到剪贴板。"""
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.dh_status.configure(text="✅ 已复制该条发言")
+        except Exception:
+            pass
+
+    def _dh_scroll_bottom(self):
+        try:
+            self.dh_chat_area._parent_canvas.yview_moveto(1.0)
+        except Exception:
+            pass
+
+    def _dh_append(self, msg):
+        """把一条 Message 追加到工作群气泡流 + 发言人高亮 + 计数。"""
+        # 清掉空态提示(若还在)
+        tip = getattr(self, "_dh_tip_widget", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+            self._dh_tip_widget = None
+        self._dh_bubble(msg)
+        self._dh_scroll_bottom()
+        if msg.speaker in self.dh_cards:
+            self._dh_highlight(msg.speaker)
+        cnt = len(self.dh_chat_log.recent(999))
+        self.dh_msg_count.configure(text=f"{cnt} 条消息")
+
+    def _dh_render_recent(self):
+        for w in list(self.dh_chat_area.winfo_children()):
+            w.destroy()
+        msgs = self.dh_chat_log.recent(60)
+        if not msgs:
+            tip = ctk.CTkLabel(self.dh_chat_area,
+                               text="工作群已就绪。点「开晨会」看数字人开会，或在下方直接发话…",
+                               font=F(11), text_color=UI_MUTED, wraplength=520)
+            tip.pack(pady=24)
+            self._dh_tip_widget = tip
+            return
+        self._dh_tip_widget = None
+        for m in msgs:
+            self._dh_bubble(m)
+        self._dh_scroll_bottom()
+
+    # ---------------- 群聊逐条播放(开会像真实聊天: 一条条蹦出 + 正在输入) ----------------
+    def _dh_stop_play(self):
+        """取消未播完的动画并清掉『正在输入』提示; 不删已落盘的记录。"""
+        if getattr(self, "_dh_play_after", None):
+            try:
+                self.after_cancel(self._dh_play_after)
+            except Exception:
+                pass
+            self._dh_play_after = None
+        typ = getattr(self, "_dh_typing_widget", None)
+        if typ is not None:
+            try:
+                typ.destroy()
+            except Exception:
+                pass
+            self._dh_typing_widget = None
+
+    def _dh_play_messages(self, msgs):
+        """逐条播放一批新消息: 每条先显示『XX 正在输入…』再出气泡。
+        若上一批还在播, 先把历史全部铺出来再播新的一批(可打断, 不丢消息)。"""
+        self._dh_stop_play()
+        # 先把落盘的所有历史一次性铺好(不含本轮), 本轮交给动画逐条播
+        for w in list(self.dh_chat_area.winfo_children()):
+            w.destroy()
+        self._dh_tip_widget = None
+        history = list(self.dh_chat_log.recent(60))
+        n = len(msgs)
+        for m in (history[:-n] if n and n <= len(history) else history):
+            self._dh_bubble(m)
+        if not msgs:
+            self._dh_scroll_bottom()
+            return
+        self._dh_play_queue = list(msgs)
+        self._dh_play_total = n
+        self._dh_play_shown = 0
+        self.dh_msg_count.configure(text=f"0/{n} 条 · 播放中")
+        self._dh_play_step()
+
+    def _dh_play_step(self):
+        """播放下一条: 先显示 typing 提示, 延时后出气泡, 再递归下一条。"""
+        if not self._dh_play_queue:
+            self._dh_typing_widget = None
+            self._dh_play_after = None
+            self.dh_msg_count.configure(text=f"{len(self.dh_chat_log.recent(999))} 条消息")
+            self.dh_status.configure(text=f"✅ 完成 · 本轮 {self._dh_play_total} 条对话")
+            return
+        msg = self._dh_play_queue.pop(0)
+        self._dh_scroll_bottom()
+        # 系统播报不装"正在输入"; 数字人/老板都装, 更像真人聊天
+        if msg.speaker != "system":
+            who = "你（老板）" if msg.speaker == "boss" else (
+                  dh_mod.BY_ID[msg.speaker].name if msg.speaker in dh_mod.BY_ID else str(msg.speaker))
+            typ = ctk.CTkLabel(self.dh_chat_area, text=f"  {who} 正在输入…",
+                               font=F(9), text_color=UI_MUTED, anchor="w")
+            typ.pack(anchor="w", padx=14, pady=(2, 0))
+            self._dh_typing_widget = typ
+            self._dh_scroll_bottom()
+        # 按字数给一个自然的打字延时(短句快, 长句慢), 避免机械等间隔
+        delay = 320 if msg.speaker == "system" else min(1100, 380 + len(msg.text) * 6)
+
+        def _reveal():
+            typ = getattr(self, "_dh_typing_widget", None)
+            if typ is not None:
+                try:
+                    typ.destroy()
+                except Exception:
+                    pass
+                self._dh_typing_widget = None
+            self._dh_append_bubble_only(msg)
+            self._dh_play_shown += 1
+            self.dh_msg_count.configure(
+                text=f"{self._dh_play_shown}/{self._dh_play_total} 条 · 播放中")
+            self._dh_play_after = self.after(90, self._dh_play_step)  # 气泡之间留一点呼吸
+
+        self._dh_play_after = self.after(delay, _reveal)
+
+    def _dh_append_bubble_only(self, msg):
+        """播放时只渲染气泡 + 高亮(消息落盘已由 worker 完成, 这里不重复 append)。"""
+        self._dh_bubble(msg)
+        self._dh_scroll_bottom()
+        if msg.speaker in self.dh_cards:
+            self._dh_highlight(msg.speaker)
+
+    # ---------------- 视图切换 + 业绩/交易/动态看板 ----------------
+    def _dh_switch_view(self, label):
+        key = ("chat" if "工作群" in label else "board" if "业绩" in label else
+               "trade" if "实时交易" in label else "gate" if "待拍板" in label else "feed")
+        for k, v in self.dh_views.items():
+            if k == key:
+                v.lift()
+            else:
+                v.lower()
+        if key == "board":
+            self._dh_render_board()
+        elif key == "trade":
+            self._dh_render_trade()
+        elif key == "feed":
+            self._dh_render_feed()
+        elif key == "gate":
+            self._dh_render_gates()
+
+    def _dh_render_gates(self):
+        """待拍板区 = ①已拍板记录(追溯决策闭环) + ②待批准闸门(可直接批准/驳回)。"""
+        for w in list(self.dh_gate_area.winfo_children()):
+            w.destroy()
+
+        # ① 已拍板/派活记录(来自 boss_decisions.jsonl): 让决策闭环可见可追溯
+        try:
+            records = dh_mod.load_decision_records(12)
+        except Exception:
+            records = []
+        hist = ctk.CTkFrame(self.dh_gate_area, fg_color=UI_SOFT, corner_radius=8)
+        hist.pack(fill="x", padx=8, pady=(6, 4))
+        h = ctk.CTkFrame(hist, fg_color="transparent")
+        h.pack(fill="x", padx=10, pady=(7, 2))
+        ctk.CTkLabel(h, text=f"📌 已拍板 / 已派活记录（{len(records)}）", font=F(11, True),
+                     text_color=UI_PURPLE).pack(side="left")
+        ctk.CTkLabel(h, text="仅本地留痕, 平台操作由你本人完成", font=F(9),
+                     text_color=UI_MUTED).pack(side="right")
+        if not records:
+            ctk.CTkLabel(hist, text="还没有拍板记录。批准闸门、对争论下结论、或一句话派活后, 会留痕在这里。",
+                         font=F(10), text_color=UI_MUTED, wraplength=560, justify="left").pack(
+                             anchor="w", padx=10, pady=(0, 8))
+        else:
+            act_icon = {"approve": "✅", "reject": "❌", "rule": "📌", "task": "👤"}
+            act_name = {"approve": "批准", "reject": "驳回", "rule": "拍板", "task": "派活"}
+            for rec in records:
+                a = rec.get("action", "")
+                summary = rec.get("note") or rec.get("detail") or rec.get("target", "")
+                detail = rec.get("detail", "")
+                ts = (rec.get("ts", "") or "")[-16:]
+                row = ctk.CTkFrame(hist, fg_color=UI_CARD, corner_radius=6)
+                row.pack(fill="x", padx=6, pady=2)
+                ctk.CTkLabel(row, text=f"{act_icon.get(a, '•')} {act_name.get(a, a)}",
+                             font=F(10, True), text_color=UI_PURPLE, width=44, anchor="w").pack(
+                                 side="left", padx=(8, 2), pady=5)
+                ctk.CTkLabel(row, text=summary[:46], font=F(10), text_color=UI_TEXT,
+                             wraplength=380, anchor="w").pack(side="left", padx=2, pady=5)
+                if ts:
+                    ctk.CTkLabel(row, text=ts, font=F(8), text_color=UI_MUTED).pack(side="right", padx=8)
+
+        # ② 待批准闸门
+        items = []
+        try:
+            for task in company_mod.pending_tasks():
+                items.append({**task, "_src": "company"})
+        except Exception:
+            pass
+        try:
+            import digital_employee as de
+            for task in de.pending_tasks():
+                if not any(i.get("id") == task.get("id") for i in items):
+                    items.append({**task, "_src": "de"})
+        except Exception:
+            pass
+        if not items:
+            ctk.CTkLabel(self.dh_gate_area,
+                         text="✅ 暂无待拍板闸门。跑完「跑一天」或一场会议后, 上架/采购/开票等闸门会汇总到这里, "
+                              "你可以直接批准或驳回——数字人据此回执, 但平台提交仍由你本人完成。",
+                         font=F(11), text_color=UI_MUTED, wraplength=560, justify="left").pack(pady=20, padx=16)
+            return
+        ctk.CTkLabel(self.dh_gate_area, text="🔒 待你批准的闸门", font=F(11, True),
+                     text_color=UI_ORANGE).pack(anchor="w", padx=12, pady=(10, 2))
+        for t in items:
+            tid = t.get("id", "")
+            title = t.get("title") or t.get("desc") or tid
+            kind = t.get("kind", "")
+            cnt = t.get("count", "")
+            src = t.get("_src", "")
+            row = ctk.CTkFrame(self.dh_gate_area, fg_color=UI_CARD, corner_radius=8,
+                               border_width=1, border_color=UI_ORANGE)
+            row.pack(fill="x", padx=8, pady=5)
+            head = ctk.CTkFrame(row, fg_color="transparent")
+            head.pack(fill="x", padx=10, pady=(8, 2))
+            ctk.CTkLabel(head, text=f"🔒 {title}", font=F(11, True),
+                         text_color=UI_ORANGE, anchor="w").pack(side="left")
+            meta = f"{kind} · {cnt}项" if cnt else kind
+            ctk.CTkLabel(head, text=f"{meta} [{src}]", font=F(9),
+                         text_color=UI_MUTED).pack(side="right")
+            btns = ctk.CTkFrame(row, fg_color="transparent")
+            btns.pack(fill="x", padx=10, pady=(2, 8))
+            self._btn(btns, "✅ 批准", lambda i=tid: self._dh_rule_gate(i, "approve"), "green", 82)
+            self._btn(btns, "❌ 驳回", lambda i=tid: self._dh_rule_gate(i, "reject"), "ghost", 82)
+            ctk.CTkLabel(btns, text="批准=本地确认已备料, 不代提交", font=F(9),
+                         text_color=UI_MUTED).pack(side="left", padx=10)
+
+    def _dh_rule_gate(self, task_id, action):
+        """老板对某闸门拍板: 真执行 + 数字人回执, 结果进工作群。"""
+        word = "批准" if action == "approve" else "驳回"
+        item = {"id": task_id}
+        try:
+            cfg = dh_mod.load_cfg()
+            msgs, v, eff = dh_mod.boss_rule(f"{word} {task_id}", pending=[item], cfg=cfg, use_llm=False)
+            for m in msgs:
+                self.dh_chat_log.append(m)
+            self._emit("dh_done", msgs)
+            self.dh_status.configure(text=f"✅ 已{word}闸门 · {eff['detail'][:36]}")
+        except Exception as e:
+            self._emit("dh_err", str(e))
+
+    def _dh_kpi_card(self, parent, title, value, sub="", tone="blue"):
+        color = {"blue": UI_BLUE, "green": UI_GREEN, "orange": UI_ORANGE,
+                 "red": UI_RED, "purple": UI_PURPLE}.get(tone, UI_BLUE)
+        card = ctk.CTkFrame(parent, fg_color=UI_CARD, corner_radius=10,
+                            border_width=1, border_color=UI_BORDER)
+        ctk.CTkLabel(card, text=title, font=F(10), text_color=UI_MUTED).pack(anchor="w", padx=12, pady=(9, 0))
+        ctk.CTkLabel(card, text=value, font=F(20, True), text_color=color).pack(anchor="w", padx=12, pady=(2, 0))
+        if sub:
+            ctk.CTkLabel(card, text=sub, font=F(9), text_color=UI_MUTED).pack(anchor="w", padx=12, pady=(0, 9))
+        else:
+            ctk.CTkLabel(card, text=" ", font=F(6)).pack(pady=(0, 2))
+        return card
+
+    def _dh_render_board(self):
+        """业绩看板: 深色大数据大屏(与经营驾驶舱共用绘制), 读真实数据。"""
+        for w in list(self.dh_board.winfo_children()):
+            w.destroy()
+        orders = getattr(self, "orders", []) or []
+        ad_rows = getattr(self, "ad_rows", []) or []
+        fin = getattr(self, "fin_result", None)
+        # 大屏(共用绘制)
+        screen = ctk.CTkFrame(self.dh_board, fg_color="#0b1220", corner_radius=12)
+        screen.pack(fill="x", padx=8, pady=(8, 4))
+        cv = tk.Canvas(screen, height=360, bg="#0b1220", highlightthickness=0, bd=0)
+        cv.pack(fill="x", padx=2, pady=2)
+        self._paint_bigscreen(cv, cockpit_mod.build_payload(self._ck_ctx()), 360)
+        ctk.CTkLabel(self.dh_board,
+                     text=("📊 大屏指标来自已导入的订单/广告/财务/公司引擎 · 实时联动" if orders else
+                           "⚠ 尚未导入订单, 请到「财务对账」导入 CSV 后大屏自动显示真实指标"),
+                     font=F(10), text_color=UI_MUTED if orders else UI_ORANGE,
+                     wraplength=680, justify="left").pack(anchor="w", padx=14, pady=(6, 2))
+        has_orders = bool(orders)
+
+        if has_orders:
+            try:
+                import analysis
+                k = analysis.store_kpi(orders)
+            except Exception as e:
+                k = {}
+            try:
+                import ad_roi
+                ov = ad_roi.overall(ad_rows) if ad_rows else None
+            except Exception:
+                ov = None
+        else:
+            k, ov = {}, None
+
+        banner = ctk.CTkLabel(
+            self.dh_board,
+            text=("📊 业绩数据来自已导入的订单/广告/财务模块" if has_orders else
+                  "⚠️ 尚未导入订单数据 —— 请先在「财务对账 / 订单」页导入订单 CSV，指标将自动显示"),
+            font=F(11, True), text_color=UI_MUTED if has_orders else UI_ORANGE,
+            wraplength=680)
+        banner.pack(anchor="w", padx=14, pady=(12, 8))
+
+        fin_summary = (fin.get("summary") or {}) if isinstance(fin, dict) else {}
+        net_after = fin_summary.get("net_profit_after_ad", fin_summary.get("net_profit"))
+        roi_val = getattr(ov, "roi", None) if ov else None
+
+        cards = [
+            ("总成交额 GMV", f"¥{k.get('revenue', 0):,.0f}", f"{k.get('orders', 0)} 单 / {k.get('units', 0)} 件", "blue", has_orders),
+            ("订单净利", f"¥{k.get('net_profit', 0):,.0f}", f"净利率 {k.get('net_margin', 0)}%", "green" if k.get('net_profit', 0) >= 0 else "red", has_orders),
+            ("客单价", f"¥{k.get('avg_order_value', 0):,.0f}", "平均每单", "purple", has_orders),
+            ("广告投产 ROI", f"{roi_val:.2f}" if roi_val is not None else "待导入", "低于 1 即亏损" if roi_val is not None else "导入广告CSV", "orange" if (roi_val or 0) < 1.5 else "green", roi_val is not None),
+            ("扣广告后净利", f"¥{net_after:,.0f}" if net_after is not None else "待导入", "财务对账真实口径", "green" if (net_after or 0) >= 0 else "red", net_after is not None),
+            ("货源关联率", f"{k.get('linked_rate', 0)}%", "关联 1688 才能算真利润", "blue", has_orders),
+        ]
+        grid = ctk.CTkFrame(self.dh_board, fg_color="transparent")
+        grid.pack(fill="x", padx=10, pady=4)
+        for i, (title, value, sub, tone, ok) in enumerate(cards):
+            disp_v = value if ok else "—"
+            self._dh_kpi_card(grid, title, disp_v, sub if ok else "待导入数据", tone).grid(
+                row=i // 3, column=i % 3, padx=6, pady=6, sticky="nsew")
+            grid.grid_columnconfigure(i % 3, weight=1)
+
+        # 待办提示(复用早报逻辑)
+        try:
+            import daily_brief
+            ctx = {
+                "products": getattr(self, "products", []),
+                "orders": orders, "ad_rows": ad_rows,
+                "finance_result": fin,
+                "competitor_result": getattr(self, "comp_result", None),
+                "cs_chat_rows": getattr(self, "cs_chat_rows", []),
+                "config": getattr(self, "config", None),
+            }
+            brief = daily_brief.build(ctx, use_llm=False)
+            todos = brief.get("todos") or []
+            if todos:
+                ttl = ctk.CTkLabel(self.dh_board, text="🔥 今日优先待办", font=F(12, True), text_color=UI_ORANGE)
+                ttl.pack(anchor="w", padx=14, pady=(14, 4))
+                for pr, txt in todos[:8]:
+                    ctk.CTkLabel(self.dh_board, text=f"  [{pr}] {txt}", font=F(11),
+                                 text_color=UI_TEXT, wraplength=680, anchor="w").pack(anchor="w", padx=16, pady=2)
+        except Exception:
+            pass
+
+    def _dh_render_trade(self):
+        """实时交易: 订单流水(最新在前)。"""
+        for w in list(self.dh_trade_area.winfo_children()):
+            w.destroy()
+        orders = getattr(self, "orders", []) or []
+        if not orders:
+            ctk.CTkLabel(self.dh_trade_area,
+                         text="暂无订单流水。请先在「财务对账 / 订单」页导入订单 CSV。",
+                         font=F(12), text_color=UI_ORANGE, wraplength=520).pack(pady=30)
+            return
+        # 表头
+        hdr = ctk.CTkFrame(self.dh_trade_area, fg_color=UI_SOFT, corner_radius=6)
+        hdr.pack(fill="x", padx=4, pady=4)
+        # 右侧面板较窄: 主行 5 列(单号放数据行子行显示, 避免第6列被裁切)
+        for txt, wd in [("成交时间", 92), ("订单号", 108), ("商品", 118),
+                        ("金额", 58), ("净利", 58)]:
+            ctk.CTkLabel(hdr, text=txt, font=F(10, True), text_color=UI_BLUE,
+                         width=wd, anchor="w").pack(side="left", padx=4, pady=6)
+        # 按 pay_time 倒序, 取前 30
+        try:
+            rows = sorted(orders, key=lambda o: str(getattr(o, "pay_time", "")), reverse=True)[:30]
+        except Exception:
+            rows = list(reversed(orders))[:30]
+        for o in rows:
+            r = ctk.CTkFrame(self.dh_trade_area, fg_color=UI_CARD, corner_radius=4)
+            r.pack(fill="x", padx=4, pady=1)
+            profit = getattr(o, "net_profit", 0) or 0
+            pcolor = UI_GREEN if profit >= 0 else UI_RED
+            track = getattr(o, "tracking_no", "") or ""
+            top = ctk.CTkFrame(r, fg_color="transparent")
+            top.pack(fill="x")
+            cells = [
+                (str(getattr(o, "pay_time", ""))[-16:], 92, UI_MUTED),
+                (str(getattr(o, "order_sn", ""))[:16], 108, UI_TEXT),
+                (str(getattr(o, "goods_name", ""))[:12], 118, UI_TEXT),
+                (f"¥{(getattr(o, 'price', 0) or 0):,.0f}", 58, UI_TEXT),
+                (f"¥{profit:,.0f}", 58, pcolor),
+            ]
+            for txt, wd, color in cells:
+                ctk.CTkLabel(top, text=txt, font=F(10), text_color=color,
+                             width=wd, anchor="w").pack(side="left", padx=4, pady=4)
+            if track:
+                ctk.CTkLabel(r, text=f"🚚 快递单号 {track}", font=F(8), text_color=UI_GREEN,
+                             anchor="w").pack(fill="x", padx=6, pady=(0, 3))
+
+    def _dh_render_feed(self):
+        """公司动态: 从决策/待办/聊天/引擎状态派生的事件流。"""
+        for w in list(self.dh_feed.winfo_children()):
+            w.destroy()
+        events = []
+
+        # 1) 公司引擎决策
+        try:
+            st = company_mod.load_state()
+            for d in (st.get("decisions") or [])[-8:]:
+                events.append((d.get("ts", ""), "📌",
+                               f"{d.get('source', 'rule')} 决策：{d.get('action', '')}",
+                               str(d.get("reason", ""))[:60], UI_GREEN))
+        except Exception:
+            pass
+        # 2) 数字员工待办
+        try:
+            import digital_employee
+            for t in digital_employee.pending_tasks()[:6]:
+                events.append(("", "🔒",
+                               f"待办：{t.get('title', t.get('kind', '任务'))}",
+                               "等待老板确认，数字人不会代为提交", UI_ORANGE))
+        except Exception:
+            pass
+        # 3) 最近聊天(取高管/决策类)
+        for m in self.dh_chat_log.recent(40):
+            if m.kind in ("decision", "gate") or (m.speaker in dh_mod.BY_ID and
+                    dh_mod.BY_ID[m.speaker].tier == "exec"):
+                who = dh_mod.BY_ID[m.speaker].name if m.speaker in dh_mod.BY_ID else m.speaker
+                events.append((m.ts, "💬", f"{who}：{m.text[:42]}", "", UI_BLUE))
+
+        # 按时间倒序展示
+        if not events:
+            ctk.CTkLabel(self.dh_feed,
+                         text="暂无动态。点「开晨会」或「跑一天」，公司的决策与协作会实时汇入这里。",
+                         font=F(12), text_color=UI_MUTED, wraplength=520).pack(pady=30)
+            return
+        events.reverse()
+        for ts, icon, title, sub, color in events:
+            row = ctk.CTkFrame(self.dh_feed, fg_color=UI_CARD, corner_radius=8,
+                               border_width=1, border_color=UI_BORDER)
+            row.pack(fill="x", padx=8, pady=4)
+            ctk.CTkLabel(row, text=icon, font=F(16)).pack(side="left", padx=(10, 4), pady=10)
+            txtf = ctk.CTkFrame(row, fg_color="transparent")
+            txtf.pack(side="left", fill="x", expand=True, pady=6)
+            ctk.CTkLabel(txtf, text=title, font=F(11, True), text_color=color,
+                         wraplength=560, anchor="w").pack(anchor="w")
+            if sub:
+                ctk.CTkLabel(txtf, text=sub, font=F(9), text_color=UI_MUTED,
+                             wraplength=560, anchor="w").pack(anchor="w")
+            if ts:
+                ctk.CTkLabel(row, text=ts[-16:], font=F(9), text_color=UI_MUTED).pack(side="right", padx=10)
+
+    def _dh_real_stats(self):
+        """从已导入的真实业务数据组装场景指标; 缺数据用合理占位并标注。"""
+        stats = {"goal": self.dh_goal.get().strip() or "把净利提到15%"}
+        # 真实经营里程碑(company_state): 轮次/达成度历史/策略/待办, 供周报会/绩效面谈引用
+        try:
+            stats["milestones"] = dh_mod.load_milestones()
+        except Exception:
+            pass
+        # 数据质询用: 达成度 / 待拍板数 / 订单数(与场景共用同一份真实口径)
+        try:
+            ms = stats.get("milestones", {})
+            if ms.get("has_real"):
+                stats["achievement"] = {"round": ms.get("round", 0),
+                                        "history": ms.get("history", []),
+                                        "delta": ms.get("delta", 0)}
+        except Exception:
+            pass
+        try:
+            import company as co
+            stats["pending"] = len(co.pending_tasks())
+        except Exception:
+            try:
+                import digital_employee as de
+                stats["pending"] = len(de.pending_tasks())
+            except Exception:
+                pass
+        # 选品评审会: 用 selector 的真实评分结果(档位分布 + 最高分款)
+        products = getattr(self, "products", []) or []
+        if products:
+            try:
+                import selector
+                scored = selector.score_all(products, getattr(self, "config", None))
+                grades = {}
+                for s in scored:
+                    g = s.get("grade", "?")
+                    grades[g] = grades.get(g, 0) + 1
+                tier_summary = "、".join(f"{g}档 {c}款" for g, c in sorted(grades.items()))
+                top = max(scored, key=lambda s: s.get("total", 0)) if scored else None
+                stats["selection"] = {
+                    "has_real": True, "total": len(scored),
+                    "tier_summary": tier_summary,
+                    "top_n": sum(1 for s in scored if s.get("recommend")),
+                    "top_item": str(top.get("item_id", ""))[:24] if top else "",
+                    "top_reason": f"评分 {top.get('total', 0)}、净利 {top.get('net_margin', 0)}%" if top else "",
+                }
+            except Exception:
+                stats["selection"] = {"has_real": False}
+        # GMV / 净利率 / 关联率
+        orders = getattr(self, "orders", []) or []
+        stats["orders"] = len(orders)
+        if orders:
+            try:
+                import analysis
+                k = analysis.store_kpi(orders)
+                stats["gmv"] = f"¥{k.get('revenue', 0):,.0f}"
+                stats["net_margin"] = f"{k.get('net_margin', 0)}"
+            except Exception:
+                pass
+        # 广告 ROI
+        ad_rows = getattr(self, "ad_rows", []) or []
+        if ad_rows:
+            try:
+                import ad_roi
+                ov = ad_roi.overall(ad_rows)
+                stats["roi"] = f"{getattr(ov, 'roi', 0):.2f}"
+            except Exception:
+                pass
+        # 负评率
+        cs = getattr(self, "cs_chat_rows", []) or []
+        if cs:
+            try:
+                import cs_qa
+                q = cs_qa.analyze(cs)
+                rate = q.get("negative_rate")
+                if rate is not None:
+                    stats["negative_rate"] = (f"{rate}%" if isinstance(rate, (int, float)) else str(rate))
+            except Exception:
+                pass
+        return stats
+
+    def _dh_run_scene(self, preset: str = None):
+        """开会: 场景可智能匹配, 参会人可按真实数据自动挑或老板指定, 后台线程跑。"""
+        label = preset or self.dh_scene_var.get()
+        stats = self._dh_real_stats()
+        self.dh_last_stats = stats
+        key = self._dh_scene_key(label, stats)
+        who = self._dh_pick_who(stats)
+        scene_label = dh_mod.SCENES.get(key, dh_mod.SCENES["standup"])[0]
+        if self.dh_cast_var.get() == CAST_MODES[1] and self.dh_manual_cast:
+            plan = dh_mod.make_cast(self.dh_manual_cast, "老板指定", key)
+        else:
+            plan = dh_mod.auto_cast(key, stats, stats.get("goal", ""), who=who)
+        self.dh_cast_plan = plan
+        self.dh_cast_hint.configure(
+            text=f"{scene_label} · {len(plan['ids'])}人参会：" + dh_mod.cast_summary(plan))
+        self._dh_refresh_cast_tags()
+        self.dh_status.configure(text=f"{scene_label}（{len(plan['ids'])}人）进行中…")
+        def worker():
+            try:
+                cfg = dh_mod.load_cfg()
+                msgs = dh_mod.run_scene(key, self.dh_round, stats, who=who,
+                                        use_llm=True, cfg=cfg, cast=plan)
+                for m in msgs:
+                    self.dh_chat_log.append(m)
+                self._emit("dh_done", msgs)
+            except Exception as e:
+                self._emit("dh_err", str(e))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _dh_standup(self):
+        """兼容旧入口: 等同于开晨会。"""
+        self._dh_run_scene(preset="🌅 晨会")
+
+    def _dh_send(self):
+        text = self.dh_say.get().strip()
+        if not text:
+            return
+        self.dh_say.delete("0", "end")
+
+        def _all_pending():
+            out = []
+            try:
+                out += list(company_mod.pending_tasks())
+            except Exception:
+                pass
+            try:
+                import digital_employee as de
+                out += list(de.pending_tasks())
+            except Exception:
+                pass
+            return out
+
+        def worker():
+            try:
+                cfg = dh_mod.load_cfg()
+                # 老板发话走决策引擎: 数据质询(真实数据回答)/一句话派活/批准驳回闸门/争论拍板
+                stats = self._dh_real_stats()
+                msgs, v, eff = dh_mod.boss_rule(text, pending=_all_pending(), cfg=cfg,
+                                                use_llm=True, stats=stats)
+                for m in msgs:
+                    self.dh_chat_log.append(m)
+                self._emit("dh_done", msgs)
+                kind = eff.get("kind", "")
+                if kind == "query":
+                    self._emit("dh_log", f"数据质询: {eff['detail'][:50]}")
+                elif kind == "task":
+                    self._emit("dh_log", f"派活: {eff['detail'][:50]}")
+                elif v.action != "chat":
+                    self._emit("dh_log", f"拍板[{v.source}] {v.action}: {eff['detail'][:50]}")
+            except Exception as e:
+                self._emit("dh_err", str(e))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _dh_clear(self):
+        if not messagebox.askyesno("确认", "清空工作群所有对话记录?"):
+            return
+        self._dh_stop_play()
+        self.dh_chat_log.clear()
+        self._dh_render_recent()
+        self.dh_msg_count.configure(text="0 条消息")
+        self.dh_status.configure(text="已清空")
+
+    def _dh_run_day(self):
+        goal = self.dh_goal.get().strip() or (
+            (company_mod.current_goal() or {}).get("text") if company_mod.current_goal() else None
+        ) or "把净利提到15%"
+        self.dh_status.configure(text="公司运转中…")
+        def emit(level, text):
+            self._emit("dh_log", f"[{str(level).upper():5s}] {text}")
+        def worker():
+            try:
+                ctx = {
+                    "products": getattr(self, "products", []),
+                    "orders": getattr(self, "orders", []),
+                    "config": getattr(self, "config", None),
+                    "cost_map": getattr(self, "cost_map", {}),
+                    "ad_rows": getattr(self, "ad_rows", []),
+                    "finance_result": getattr(self, "fin_result", None),
+                    "competitor_result": getattr(self, "comp_result", None),
+                    "cs_chat_rows": getattr(self, "cs_chat_rows", []),
+                }
+                res = company_mod.run_cycle(ctx, progress=emit)
+                # 用真实决策/待办驱动数字人对话
+                st = company_mod.load_state()
+                decisions = st.get("decisions", [])[-6:]
+                tasks = __import__("digital_employee").pending_tasks()
+                stats = {}
+                if getattr(self, "fin_result", None):
+                    s = self.fin_result.get("summary", {}) if isinstance(self.fin_result, dict) else {}
+                    stats["negative_rate"] = "—"
+                msgs = dh_mod.simulate_day(
+                    goal, self.dh_round, decisions, tasks, stats,
+                    use_llm=False, log=self.dh_chat_log)
+                self.dh_round += 1
+                self._emit("dh_done", msgs)
+            except Exception as e:
+                self._emit("dh_log", f"[ERROR] 运转失败: {e}")
+                self._emit("dh_done", None)
+        threading.Thread(target=worker, daemon=True).start()
 
     def _tab_brief(self):
         f = self.tabs.tab("全店早报")
@@ -3855,6 +5479,54 @@ class Workbench(ctk.CTk):
             except Exception:
                 pass
             self._set_status("✅ 数字员工流水线已跑完")
+        elif kind == "vc_log":
+            try:
+                self.vc_log.insert("end", str(payload) + "\n")
+                self.vc_log.see("end")
+            except Exception:
+                pass
+        elif kind == "vc_done":
+            try:
+                res = payload
+                if res is not None:
+                    self.vc_summary.configure(text=str(getattr(res, "summary", "")))
+                    self._vc_render_decisions(getattr(res, "decisions", []))
+                    wait = " · 等待批准进下一轮" if getattr(res, "awaiting_approval", False) else ""
+                    self.vc_summary.configure(text=str(getattr(res, "summary", "")) + wait)
+            except Exception:
+                pass
+            try:
+                self._refresh_vc()
+            except Exception:
+                pass
+            self._set_status("✅ 一人公司本轮已跑完")
+        elif kind == "dh_log":
+            try:
+                self.dh_status.configure(text=str(payload)[:60])
+            except Exception:
+                pass
+        elif kind == "dh_done":
+            try:
+                msgs = payload or []
+                if msgs:
+                    # 逐条播放本轮对话(带"正在输入"), 而不是整屏一下刷出
+                    self._dh_play_messages(msgs)
+                    self.dh_status.configure(text=f"🎙 播报中 · 本轮 {len(msgs)} 条")
+                    # 跑完后同步刷新其余看板(业绩/动态/待拍板可能有新数据)
+                    for refresh in (self._dh_render_board, self._dh_render_feed, self._dh_render_gates):
+                        try:
+                            refresh()
+                        except Exception:
+                            pass
+                else:
+                    self.dh_status.configure(text="⚠ 本轮无对话")
+            except Exception:
+                pass
+        elif kind == "dh_err":
+            self.dh_status.configure(text=f"⚠ {payload}")
+            self._set_status(f"⚠ 数字人公司: {payload}")
+        elif kind == "ck_chain":
+            self._handle_ck_chain(payload)
         elif kind == "err":
             if isinstance(payload, str) and payload.startswith("推流词"):
                 self._update_title_progress("err:" + payload)
@@ -4010,6 +5682,20 @@ class Workbench(ctk.CTk):
 
     def _set_status(self, text):
         self.status.configure(text=text)
+
+    def set_license_status(self, status):
+        """由启动器传入授权状态; 侧栏底部常驻显示体验倒计时。"""
+        self.license_status = status
+        if hasattr(self, "tabs") and hasattr(self.tabs, "set_license"):
+            self.tabs.set_license(status.short(), status.state)
+
+    def _open_license_panel(self):
+        """侧栏「授权状态」入口: 查看剩余天数 / 输入授权码。"""
+        try:
+            import licensing_ui
+            licensing_ui.open_panel(self, self.set_license_status)
+        except Exception as e:
+            self._set_status(f"授权面板打开失败: {e}")
 
     def _on_close(self):
         self._save_config()
