@@ -28,12 +28,29 @@ hidden = [
     "numpy", "numpy.core", "numpy._core",
 ]
 
+# 增强版专属模块: 仅当源码目录中存在时才加入 hiddenimports。
+# 开源版仓库不含这些文件, 动态过滤避免 PyInstaller 告警, 保证公开 CI 干净构建。
+_ENHANCED = [
+    "edition", "company", "digital_human", "cockpit", "backfill",
+    "licensing", "licensing_ui",
+]
+for _m in _ENHANCED:
+    _p1 = os.path.join(SPECPATH, "src", _m + ".py")
+    _p2 = os.path.join(SPECPATH, _m + ".py")
+    if os.path.isfile(_p1) or os.path.isfile(_p2):
+        hidden.append(_m)
+
 datas = []
 binaries = []
 # 离线 OCR 模型必须随包携带, 否则打包态水印识别会静默降级
 _OCR_MODEL = os.path.join(SPECPATH, "assets", "ocr", "PP-OCRv6_rec_small.onnx")
 if os.path.isfile(_OCR_MODEL):
     datas.append((_OCR_MODEL, os.path.join("assets", "ocr")))
+# 数字人头像: 注意 paths.py 打包态 ROOT=exe 所在目录, 头像实际由 build_portable.py
+# 复制到包根 assets/avatars; 这里也带上(落到 _internal)作为双保险, 体积仅 5MB。
+_AVATARS = os.path.join(SPECPATH, "assets", "avatars")
+if os.path.isdir(_AVATARS):
+    datas.append((_AVATARS, os.path.join("assets", "avatars")))
 for _pkg in ("customtkinter", "jieba", "playwright", "onnxruntime"):
     _d, _b, _h = collect_all(_pkg)
     datas += _d
