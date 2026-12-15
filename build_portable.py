@@ -29,7 +29,7 @@ LAUNCHER_BUILD = ROOT / "build" / "launcher_dist" / "WorkbenchLauncher.exe"
 # 注意: store_products.json(店铺商品抓取缓存) / suggest_cache.json(联想词缓存)
 # 属于业务数据, .gitignore 中已排除, 绝不随公开版分发; 需要时由 GUI 现场生成。
 CORE_FILES = [
-    "pricing_config.json", "publish_config.json",
+    "pricing_config.json", "publish_config.json", "company_config.json",
 ]
 # 标准版不再随包携带样本业务数据(纯代码分发): collected_1688.json / freight_rules.*
 # / sample_* 等含真实货源与运费规则, 不应分发给下载者。如需演示, 另发 demo 包。
@@ -264,6 +264,10 @@ def main():
     copy_optional(ROOT / "assets" / "active_banned_words.example.json",
                   DIST / "assets" / "active_banned_words.example.json",
                   "assets/active_banned_words.example.json (空模板)")
+    # 数字人头像(14 张真人风格职业照, ~5MB): 打包态 digital_human.AVATAR_DIR=ROOT/assets/avatars,
+    # 必须复制到包根 assets/, 否则数字人公司页头像全降级成文字占位。
+    copy_optional(ROOT / "assets" / "avatars", DIST / "assets" / "avatars",
+                  "assets/avatars (14 位数字人头像)")
     print(f"  [ok]   {LAUNCHER_EXE} / 快捷方式.vbs / vbs / bat / ico / 使用说明.txt")
 
     if args.with_browsers:
