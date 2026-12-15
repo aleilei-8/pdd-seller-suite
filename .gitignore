@@ -42,6 +42,32 @@ data/cs_faq.json
 # 注意: data/ 已整体忽略, 这里再显式声明一次以防将来调整忽略规则
 data/active_banned_words.json
 
+# ===== 增强版专属(私有, 不进公开 MIT 仓库) =====
+# 公开仓库只放"开源版"源码; 以下模块/资源/工具随私有增强包分发。
+# gui.py / app_main.py 通过 src/edition.py 探测: 模块缺失自动降级为开源版, 不崩溃。
+src/company.py
+src/digital_human.py
+src/cockpit.py
+src/backfill.py
+src/licensing.py
+src/licensing_ui.py
+assets/avatars/
+tools/gen_license.py
+tools/shot_license.py
+tools/shot_cockpit.py
+tools/shot_digital_company.py
+tools/smoke_digital_company.py
+tools/smoke_virtual_company.py
+private/
+license_state.json
+data/license_state.json
+
+# ===== 本地配置 / 私有工具 / 内部数据（不进公开仓库）=====
+.workbuddy/
+company_config.json
+tools/push_v1112.py
+一人公司_技术设计文档.md
+
 # ===== 系统 / 本地快捷方式 =====
 # .lnk 含本机绝对路径, 由 make_shortcut.py 现场生成, 不入库
 *.lnk
